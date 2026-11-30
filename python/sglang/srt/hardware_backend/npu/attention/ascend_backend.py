@@ -485,7 +485,7 @@ class AscendAttnBackend(AttentionBackend):
             and envs.SGLANG_NPU_ENABLE_SUPERKERNEL.get()
             and (
                 getattr(model_runner.model, "npu_whole_model_enabled", False)
-                or envs.WELM_NPU_SUPERKERNEL_FLASH_GATE_OPROJ.get()
+                or envs.WELM_NPU_SUPERKERNEL_ATTN.get() in (1, 2)
             )
         ):
             self._init_welm_flash_kv_aliases()
@@ -861,8 +861,9 @@ class AscendAttnBackend(AttentionBackend):
             )
             metadata.welm_flash_schedules[schedule_key] = schedule
         if welm_flash_executor is not None:
-            # The model-owned region starts after KV writes and schedule
-            # production, and also owns the post-Flash gate/OProj computation.
+            # Schedule production stays outside the model-owned region. The
+            # callback may launch fused QKV/cache writes before Flash, and also
+            # owns the post-Flash gate/OProj computation.
             return welm_flash_executor(
                 self._welm_flash_attn,
                 query,

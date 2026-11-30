@@ -8,7 +8,7 @@
 
 """FusedQkvProjNormRopeCacheMX —— WeLMv4 QKV 投影全融合算子的 MXFP8 版本。
 
-使用与 BF16 算子相同的 cannbotdsl 0.8 API；模型直接调用预量化 AOT 入口。
+使用与 BF16 算子相同的 cannbotdsl 0.8.4 API；模型直接调用预量化 AOT 入口。
 
 复刻 modelslim-mxfp8 部署路径（sglang ``_kv_mirror_mxfp8_source_projection`` /
 ``NPUMXFP8LinearMethod``）的前向数据流，把 profile 中 prefill 路径 kv-mirror 层
@@ -74,7 +74,7 @@ MX 数据布局（msmodelslim 导出 + npu_dynamic_mx_quant 输出，全部 int8
 
 import cannbotdsl
 import torch
-from cannbotdsl import Dim, MemLoc, Tensor, TensorSpec, dtypes, make_layout
+from cannbotdsl import Dim, MemLoc, Tensor, TensorSpec, dtypes, from_tensor, make_layout
 from cannbotdsl.lang import jit, kernel, vf
 from cannbotdsl.lang import range as dsl_range
 from cannbotdsl.lang.constexpr import const_expr
@@ -664,8 +664,8 @@ class FusedQkvProjNormRopeCacheMxKernel:
             # aclnnQuantMatmulV5's QuantBatchMatmulV3).
             vec_sync_all()
             # MMAD and FIXPIPE must share the compact live-M L0 layout.
-            l0c_acc = l0c.next_write(bare=True).view(
-                make_layout((cur_tokens, BASE_N))
+            l0c_acc = from_tensor(
+                l0c.next_write(), layout=make_layout((cur_tokens, BASE_N))
             )
             for k_l1 in range(K_L1_TILES):
                 a_tile = tile_slice(qx_span, (PAIR_M, K_L1), (pair, k_l1))
@@ -695,8 +695,8 @@ class FusedQkvProjNormRopeCacheMxKernel:
                 mem_copy(l1_sa_slot, sa_tile.flatten(-2, -1))
                 mem_copy(l1_sb_slot, sb_tile.flatten(-2, -1).permute(1, 0))
                 for k_l0 in range(K_L0_PER_L1):
-                    l0a_slot = l0a.next_write(bare=True).view(
-                        make_layout((cur_tokens, BASE_K))
+                    l0a_slot = from_tensor(
+                        l0a.next_write(), layout=make_layout((cur_tokens, BASE_K))
                     )
                     l0b_slot = l0b.next_write()
                     mem_copy(
@@ -802,7 +802,13 @@ class FusedQkvProjNormRopeCacheMxKernel:
 
 
 def compile_aot_mx(
-    qkv_width, num_slots, max_pos, return_v=False, positions_contiguous=True
+    qkv_width,
+    num_slots,
+    max_pos,
+    return_v=False,
+    positions_contiguous=True,
+    *,
+    enable_superkernel=False,
 ):
     """AOT-compile ONE dynamic-M MXFP8 artifact (ProviderCallable).
 
@@ -834,6 +840,10 @@ def compile_aot_mx(
     m = Dim("M", min=1)
     mirror_rows = m if n_units == 10 else 1  # plain stand-ins stay (1, 256)
     i8, bf, f32, i64 = dtypes.int8, BF16, F32, dtypes.int64
+    op.run.setOpConfig(
+        superkernel={"enabled": enable_superkernel},
+        compile={"force_jit": True},
+    )
     return cannbotdsl.compile(
         op.run,
         TensorSpec((m, HIDDEN), i8),
@@ -856,7 +866,12 @@ def compile_aot_mx(
 
 
 def compile_aot_mx_rank_chunk(
-    qkv_width, num_slots, max_pos, *, positions_contiguous=True
+    qkv_width,
+    num_slots,
+    max_pos,
+    *,
+    positions_contiguous=True,
+    enable_superkernel=False,
 ):
     """Compile a direct-write MXFP8 pipeline artifact (19 runtime args).
 
@@ -875,6 +890,10 @@ def compile_aot_mx_rank_chunk(
     m_full = Dim("Mfull", min=1)
     mirror_rows = m_full if n_units == 10 else 1
     i8, bf, f32, i64 = dtypes.int8, BF16, F32, dtypes.int64
+    op.run_rank_chunk.setOpConfig(
+        superkernel={"enabled": enable_superkernel},
+        compile={"force_jit": True},
+    )
     return cannbotdsl.compile(
         op.run_rank_chunk,
         TensorSpec((m_chunk, HIDDEN), i8),

@@ -143,8 +143,8 @@ _is_cuda = is_cuda()
 _is_npu = is_npu()
 
 # Cache only compiled programs, never per-forward Q/K/V or mirror activations.
-_WELMV4_FUSED_QKV_PROGRAMS: Dict[Tuple[Any, int, int, int, bool, bool], Any] = {}
-_WELMV4_FUSED_QKV_MX_PROGRAMS: Dict[Tuple[Any, int, int, int, bool, bool], Any] = {}
+_WELMV4_FUSED_QKV_PROGRAMS: Dict[Tuple[Any, ...], Any] = {}
+_WELMV4_FUSED_QKV_MX_PROGRAMS: Dict[Tuple[Any, ...], Any] = {}
 _WELMV4_FUSED_QKV_DECODE_PROGRAMS: Dict[Tuple[Any, ...], Any] = {}
 
 # Keep in sync with PAIR_M in fused_qkv_proj_norm_rope_cache. Aligning each
@@ -169,8 +169,8 @@ def _get_welm_prefill_ag_qkv_slices(
     return list(zip(boundaries, boundaries[1:]))
 
 
-# Temporary CANNBotDSL boundaries: keep AOT/cache handling and launches out of
-# Dynamo until the DSL/TorchNPU host runtime supports tracing these calls.
+# Keep AOT/cache handling and Python launch setup out of Dynamo. The 0.8.4
+# device launch is still captured by the enclosing NPU graph/SuperKernel scope.
 @torch.compiler.disable
 def _get_welm_fused_qkv_program(
     device: Any,
@@ -180,6 +180,7 @@ def _get_welm_fused_qkv_program(
     positions_contiguous: bool,
     *,
     rank_chunk_layout: bool = False,
+    enable_superkernel: bool = False,
 ) -> Any:
     key = (
         device,
@@ -188,6 +189,7 @@ def _get_welm_fused_qkv_program(
         max_pos,
         positions_contiguous,
         rank_chunk_layout,
+        enable_superkernel,
     )
     program = _WELMV4_FUSED_QKV_PROGRAMS.get(key)
     if program is None:
@@ -202,6 +204,7 @@ def _get_welm_fused_qkv_program(
                 num_slots,
                 max_pos,
                 positions_contiguous=positions_contiguous,
+                enable_superkernel=enable_superkernel,
             )
         else:
             program = compile_aot(
@@ -210,6 +213,7 @@ def _get_welm_fused_qkv_program(
                 max_pos,
                 return_v=True,
                 positions_contiguous=positions_contiguous,
+                enable_superkernel=enable_superkernel,
             )
         _WELMV4_FUSED_QKV_PROGRAMS[key] = program
     return program
@@ -225,6 +229,7 @@ def _get_welm_fused_qkv_decode_program(
     max_pos: int,
     *,
     mirror_input_strides: Optional[Tuple[Tuple[int, int], Tuple[int, int]]] = None,
+    enable_superkernel: bool = False,
 ) -> Any:
     # M is the physical input size (B*D for Verify), not the live request count.
     # Programs share geometry across layers; weights and activations stay inputs.
@@ -236,6 +241,7 @@ def _get_welm_fused_qkv_decode_program(
         num_slots,
         max_pos,
         mirror_input_strides,
+        enable_superkernel,
     )
     program = _WELMV4_FUSED_QKV_DECODE_PROGRAMS.get(key)
     if program is None:
@@ -263,6 +269,7 @@ def _get_welm_fused_qkv_decode_program(
             mirror_v_stride=(
                 None if mirror_input_strides is None else mirror_input_strides[1]
             ),
+            enable_superkernel=enable_superkernel,
         )
         _WELMV4_FUSED_QKV_DECODE_PROGRAMS[key] = program
     return program
@@ -277,6 +284,7 @@ def _get_welm_fused_qkv_mx_program(
     positions_contiguous: bool,
     *,
     rank_chunk_layout: bool = False,
+    enable_superkernel: bool = False,
 ) -> Any:
     key = (
         device,
@@ -285,6 +293,7 @@ def _get_welm_fused_qkv_mx_program(
         max_pos,
         positions_contiguous,
         rank_chunk_layout,
+        enable_superkernel,
     )
     program = _WELMV4_FUSED_QKV_MX_PROGRAMS.get(key)
     if program is None:
@@ -299,6 +308,7 @@ def _get_welm_fused_qkv_mx_program(
                 num_slots,
                 max_pos,
                 positions_contiguous=positions_contiguous,
+                enable_superkernel=enable_superkernel,
             )
         else:
             program = compile_aot_mx(
@@ -307,15 +317,22 @@ def _get_welm_fused_qkv_mx_program(
                 max_pos,
                 return_v=True,
                 positions_contiguous=positions_contiguous,
+                enable_superkernel=enable_superkernel,
             )
         _WELMV4_FUSED_QKV_MX_PROGRAMS[key] = program
     return program
 
 
 @torch.compiler.disable
-def _run_welm_fused_qkv_program(program: Any, *args: Any) -> None:
+def _run_welm_fused_qkv_program(
+    program: Any, *args: Any, deferred_launches=None
+) -> None:
     # The DSL launcher resolves NPU device/stream contexts in Python.
-    program(*args)
+    if deferred_launches is None:
+        program(*args)
+    else:
+        # Regional SK prepares outputs here and launches immediately before FA.
+        deferred_launches.append((program, args))
 
 
 @torch.compiler.disable
@@ -2302,6 +2319,22 @@ class Qwen2MoeAttention(nn.Module):
             )
         return self._npu_flash_region, self._npu_gate_oproj_region
 
+    def _use_npu_fused_qkv_superkernel(self, forward_batch: ForwardBatch) -> bool:
+        # Warmup and capture must select the same artifact. Whole-decoder SK
+        # already owns the outer scope; only regional mode 2 includes QKV.
+        return (
+            self._npu_flash_region is not None
+            and self._npu_flash_region.is_active
+            and envs.SGLANG_NPU_ENABLE_SUPERKERNEL.get()
+            and (
+                self._npu_flash_region.is_whole_model
+                or envs.WELM_NPU_SUPERKERNEL_ATTN.get() == 2
+            )
+            and not self.is_nextn
+            and forward_batch.forward_mode
+            in (ForwardMode.DECODE, ForwardMode.TARGET_VERIFY)
+        )
+
     @staticmethod
     def _npu_flash_attention(flash_op, query, key, value, *, padded_tokens, **kwargs):
         output, _ = flash_op(query, key, value, **kwargs)
@@ -2350,6 +2383,7 @@ class Qwen2MoeAttention(nn.Module):
         skip_o_proj_all_reduce,
         skip_o_norm,
         attn_kwargs,
+        fused_qkv_launches=None,
     ):
         backend = get_attn_backend()
         if not (
@@ -2369,6 +2403,12 @@ class Qwen2MoeAttention(nn.Module):
                 # Keep the gate dependency outside the SuperKernel fusion range.
                 torch.get_device_module().current_stream().wait_stream(self.alt_stream)
             with self._npu_flash_region.scope():
+                # Fused outputs are packed, so attention setup above this hook
+                # only forms Q views and value-independent scheduling metadata.
+                # Keep those tasks and any gate wait outside, then launch QKV
+                # (including KV writes) and FA in the same main-stream scope.
+                for program, args in fused_qkv_launches or ():
+                    _run_welm_fused_qkv_program(program, *args)
                 attn_output = self._npu_flash_region(
                     flash_op, query, key, value, **kwargs
                 )
@@ -2444,6 +2484,8 @@ class Qwen2MoeAttention(nn.Module):
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
         forward_batch: ForwardBatch,
+        *,
+        deferred_launches=None,
     ) -> Optional[
         Tuple[
             torch.Tensor,
@@ -2586,6 +2628,7 @@ class Qwen2MoeAttention(nn.Module):
                 has_mirror,
                 k_cache.shape[0],
                 cos_sin_cache.shape[0],
+                enable_superkernel=self._use_npu_fused_qkv_superkernel(forward_batch),
             )
             if program is None:
                 return None
@@ -2596,6 +2639,7 @@ class Qwen2MoeAttention(nn.Module):
                 k_cache.shape[0],
                 cos_sin_cache.shape[0],
                 positions_contiguous,
+                enable_superkernel=self._use_npu_fused_qkv_superkernel(forward_batch),
             )
 
         q = hidden_states.new_empty((num_tokens, self.q_size))
@@ -2620,7 +2664,7 @@ class Qwen2MoeAttention(nn.Module):
             v_cache,
             float(self.k_norm.eps),
         )
-        _run_welm_fused_qkv_program(program, *args)
+        _run_welm_fused_qkv_program(program, *args, deferred_launches=deferred_launches)
         return (
             q,
             k,
@@ -2636,6 +2680,8 @@ class Qwen2MoeAttention(nn.Module):
         forward_batch: ForwardBatch,
         mirror_k: torch.Tensor,
         mirror_v: torch.Tensor,
+        *,
+        deferred_launches=None,
     ):
         """Q-only projection plus consumer K norm/RoPE and physical KV writes."""
         num_tokens = hidden_states.shape[0]
@@ -2726,6 +2772,7 @@ class Qwen2MoeAttention(nn.Module):
             k_cache.shape[0],
             cos_sin_cache.shape[0],
             mirror_input_strides=(tuple(mirror_k.stride()), tuple(mirror_v.stride())),
+            enable_superkernel=self._use_npu_fused_qkv_superkernel(forward_batch),
         )
         if program is None:
             return None
@@ -2748,6 +2795,7 @@ class Qwen2MoeAttention(nn.Module):
             k_cache,
             v_cache,
             float(self.k_norm.eps),
+            deferred_launches=deferred_launches,
         )
         return q, k, v, None, None
 
@@ -2757,6 +2805,8 @@ class Qwen2MoeAttention(nn.Module):
         hidden_states: torch.Tensor,
         forward_batch: ForwardBatch,
         all_gather_group: Optional[Any] = None,
+        *,
+        deferred_launches=None,
     ) -> Optional[
         Tuple[
             Tuple[
@@ -2836,6 +2886,7 @@ class Qwen2MoeAttention(nn.Module):
             k_cache.shape[0],
             cos_sin_cache.shape[0],
             positions_contiguous,
+            enable_superkernel=self._use_npu_fused_qkv_superkernel(forward_batch),
         )
         positions = positions.to(torch.int64)
         slots = slots.to(torch.int64)
@@ -2875,6 +2926,7 @@ class Qwen2MoeAttention(nn.Module):
             k_cache,
             v_cache,
             float(self.k_norm.eps),
+            deferred_launches=deferred_launches,
         )
         return (
             (
@@ -3607,6 +3659,16 @@ class Qwen2MoeAttention(nn.Module):
                 "active draft decode."
             )
 
+        # Only regional Decode/Verify SK moves the launch into the FA callback.
+        # Whole-decoder SK already encloses the immediate launch; prefill and
+        # NextN retain their existing execution order. This queue is per forward,
+        # never retained on the module or in the compiled-program cache.
+        fused_qkv_launches = (
+            []
+            if self._use_npu_fused_qkv_superkernel(forward_batch)
+            and not self._npu_flash_region.is_whole_model
+            else None
+        )
         fused_qkv = None
         if prefill_ag_qkv_slices is not None:
             # Only Gate consumes this chunk-major arena. Attention and mirror
@@ -3637,6 +3699,7 @@ class Qwen2MoeAttention(nn.Module):
                     hidden_states,
                     forward_batch,
                     prefill_mxfp8_all_gather_group,
+                    deferred_launches=fused_qkv_launches,
                 )
                 if result is not None:
                     (
@@ -3646,7 +3709,10 @@ class Qwen2MoeAttention(nn.Module):
                     ) = result
             else:
                 fused_qkv = self._try_npu_fused_qkv(
-                    positions, hidden_states, forward_batch
+                    positions,
+                    hidden_states,
+                    forward_batch,
+                    deferred_launches=fused_qkv_launches,
                 )
         if fused_qkv is not None:
             q, k, v, mirror_k, mirror_v = fused_qkv
@@ -3801,7 +3867,12 @@ class Qwen2MoeAttention(nn.Module):
                     and k is not None
                 ):
                     fused_qkv = self._try_npu_fused_mirror_qkv(
-                        positions, hidden_states, forward_batch, k, v
+                        positions,
+                        hidden_states,
+                        forward_batch,
+                        k,
+                        v,
+                        deferred_launches=fused_qkv_launches,
                     )
                 if fused_qkv is not None:
                     q, k, v, _, _ = fused_qkv
@@ -4019,6 +4090,7 @@ class Qwen2MoeAttention(nn.Module):
                 skip_o_proj_all_reduce=skip_o_proj_all_reduce,
                 skip_o_norm=skip_o_norm,
                 attn_kwargs=attn_kwargs,
+                fused_qkv_launches=fused_qkv_launches,
             )
         if forward_batch.welm_prefill_graph is not None:
             attn_output = forward_batch.welm_prefill_graph.flash(
@@ -6217,7 +6289,10 @@ class WeLMV4MoeForCausalLM(nn.Module):
             return
         # The CLI selects the entire decoder. Old region switches do not select
         # kernels or scopes in this mode, even when static/SK are disabled.
-        flash_enabled = whole_model or envs.WELM_NPU_SUPERKERNEL_FLASH_GATE_OPROJ.get()
+        flash_mode = 2 if whole_model else envs.WELM_NPU_SUPERKERNEL_ATTN.get()
+        if flash_mode not in (0, 1, 2):
+            raise ValueError("WELM_NPU_SUPERKERNEL_ATTN must be 0, 1 or 2")
+        flash_enabled = flash_mode != 0
         ffn_mode = 2 if whole_model else envs.WELM_NPU_SUPERKERNEL_MOE.get()
         if ffn_mode not in (0, 1, 2):
             raise ValueError("WELM_NPU_SUPERKERNEL_MOE must be 0, 1 or 2")

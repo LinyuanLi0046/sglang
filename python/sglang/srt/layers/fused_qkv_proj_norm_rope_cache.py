@@ -8,7 +8,7 @@
 
 """FusedQkvProjNormRopeCache -- WeLMv4 QKV 投影全融合算子(P2,Cube+Vector 复合核).
 
-使用与 MXFP8 算子相同的 cannbotdsl 0.8 API。
+使用与 MXFP8 算子相同的 cannbotdsl 0.8.4 API。
 
 将 sglang WeLMv4 prefill 路径 kv-mirror 层的完整 9 步序列(matmul_fusion.md 步骤 1-8)
 融合为 1 个 MIX_AIC_1_2 复合核:
@@ -63,7 +63,7 @@ fp32(复刻原始"qkv 以 bf16 落 GM,后处理 kernel 读回"的舍入语义;�
 
 import cannbotdsl
 import torch
-from cannbotdsl import Dim, MemLoc, Tensor, TensorSpec, dtypes, make_layout
+from cannbotdsl import Dim, MemLoc, Tensor, TensorSpec, dtypes, from_tensor, make_layout
 from cannbotdsl.lang import jit, kernel, vf
 from cannbotdsl.lang import range as dsl_range
 from cannbotdsl.lang.constexpr import const_expr
@@ -663,8 +663,8 @@ class FusedQkvProjNormRopeCacheKernel:
             # ---- cube: K-loop MMAD accumulation for unit u ----
             vec_sync_all()
             # MMAD and FIXPIPE must share the compact live-M L0 layout.
-            l0c_acc = l0c.next_write(bare=True).view(
-                make_layout((cur_tokens, BASE_N))
+            l0c_acc = from_tensor(
+                l0c.next_write(), layout=make_layout((cur_tokens, BASE_N))
             )
             for k_l1 in range(K_L1_TILES):
                 a_tile = tile_slice(hidden_span, (PAIR_M, K_L1), (pair, k_l1))
@@ -685,8 +685,8 @@ class FusedQkvProjNormRopeCacheKernel:
                     options=copy_options(l2_cache_ctl=1),
                 )
                 for k_l0 in range(K_L0_PER_L1):
-                    l0a_slot = l0a.next_write(bare=True).view(
-                        make_layout((cur_tokens, BASE_K))
+                    l0a_slot = from_tensor(
+                        l0a.next_write(), layout=make_layout((cur_tokens, BASE_K))
                     )
                     l0b_slot = l0b.next_write()
                     mem_copy(
@@ -788,6 +788,8 @@ def compile_aot(
     max_pos,
     return_v=False,
     positions_contiguous=True,
+    *,
+    enable_superkernel=False,
 ):
     """AOT-compile ONE dynamic-M artifact (ProviderCallable).
 
@@ -804,6 +806,8 @@ def compile_aot(
             runtime-contiguous position run); False = decode artifact
             (per-token gather, arbitrary positions). Both share the identical
             dynamic-M Dim and epilogue math.
+        enable_superkernel: export the 0.8.4 SuperKernel entry. Callers caching
+            programs must distinguish this policy from the ordinary artifact.
 
     The returned callable takes the same 14 runtime arguments as
     ``FusedQkvProjNormRopeCache.run`` (gamma as (1, 256)).
@@ -841,6 +845,10 @@ def compile_aot(
         TensorSpec((num_slots, HEAD_DIM), bf),
         dtypes.float32,
     )
+    op.run.setOpConfig(
+        superkernel={"enabled": enable_superkernel},
+        compile={"force_jit": True},
+    )
     return cannbotdsl.compile(op.run, *specs)
 
 
@@ -850,6 +858,7 @@ def compile_aot_rank_chunk(
     max_pos,
     *,
     positions_contiguous=True,
+    enable_superkernel=False,
 ):
     """Compile the direct-write BF16 pipeline artifact (17 runtime args).
 
@@ -888,6 +897,10 @@ def compile_aot_rank_chunk(
         dtypes.int64,
         dtypes.int64,
         dtypes.int64,
+    )
+    op.run_rank_chunk.setOpConfig(
+        superkernel={"enabled": enable_superkernel},
+        compile={"force_jit": True},
     )
     return cannbotdsl.compile(op.run_rank_chunk, *specs)
 
@@ -1036,6 +1049,8 @@ def fused_qkv_proj_norm_rope_cache(
     return_v=False,
     validate=True,
     positions_contiguous=None,
+    *,
+    enable_superkernel=False,
 ):
     """WeLMv4 QKV 投影 + 后处理全融合前向（对外公开入口）。
 
@@ -1174,6 +1189,10 @@ def fused_qkv_proj_norm_rope_cache(
         return_v=return_v,
         has_mirror=(n_units == 10),
         positions_contiguous=positions_contiguous,
+    )
+    op.run.setOpConfig(
+        superkernel={"enabled": enable_superkernel},
+        compile={"force_jit": True},
     )
     op.run(
         hidden,

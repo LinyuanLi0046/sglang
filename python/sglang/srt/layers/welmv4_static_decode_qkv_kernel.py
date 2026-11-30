@@ -15,6 +15,7 @@ layers also produce raw mirror K/V, and Q-only programs leave K/V and caches
 untouched. Mirror-consumer programs project only Q; their spare AIV1 lanes
 normalize/rotate external raw K and scatter K/V while AIV0 handles Q RoPE.
 Framework admission and cache binding belong to the caller.
+The current implementation uses the CANNBotDSL 0.8.4 view and compilation APIs.
 
 The 16-row tile and NK L0B layout follow the standalone candidate. Any
 positive M is specialized, including B*D Verify inputs and a partial last
@@ -26,7 +27,7 @@ launches mutate caller-owned output and token-major cache tensors in place.
 """
 
 import cannbotdsl
-from cannbotdsl import MemLoc, Tensor, TensorSpec, dtypes, make_layout
+from cannbotdsl import MemLoc, Tensor, TensorSpec, dtypes, from_tensor, make_layout
 from cannbotdsl.lang import jit, kernel, vf
 from cannbotdsl.lang import range as dsl_range
 from cannbotdsl.lang.constexpr import const_expr
@@ -473,8 +474,8 @@ class FusedQkvProjNormRopeCacheTP1Kernel:
                 if cur_tokens > self.tile_m:
                     cur_tokens = self.tile_m
 
-            l0c_acc = l0c.next_write(bare=True).view(
-                make_layout((cur_tokens, BASE_N))
+            l0c_acc = from_tensor(
+                l0c.next_write(), layout=make_layout((cur_tokens, BASE_N))
             )
             for k_l1 in range(K_L1_TILES):
                 a_tile = tile_slice(gm_hidden, (pair_m, K_L1), (pair, k_l1))
@@ -491,8 +492,8 @@ class FusedQkvProjNormRopeCacheTP1Kernel:
                 l1_a_slot = l1_a_write
                 l1_b_slot = l1_b.next_read()
                 for k_l0 in range(K_L0_PER_L1):
-                    l0a_write = l0a.next_write(bare=True).view(
-                        make_layout((cur_tokens, BASE_K))
+                    l0a_write = from_tensor(
+                        l0a.next_write(), layout=make_layout((cur_tokens, BASE_K))
                     )
                     mem_copy(
                         l0a_write,
@@ -736,6 +737,7 @@ def compile_qkv(
     mirror_consumer: bool = False,
     mirror_k_stride: tuple[int, int] | None = None,
     mirror_v_stride: tuple[int, int] | None = None,
+    enable_superkernel: bool = False,
 ):
     """Compile one static-M, NK-layout rank-local BF16 Decode/Verify program.
 
@@ -835,5 +837,9 @@ def compile_qkv(
         TensorSpec((num_slots, kv_width), BF16),
         TensorSpec((num_slots, kv_width), BF16),
         F32,
+    )
+    op.run.setOpConfig(
+        superkernel={"enabled": enable_superkernel},
+        compile={"force_jit": True},
     )
     return cannbotdsl.compile(op.run, *specs)

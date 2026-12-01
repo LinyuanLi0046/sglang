@@ -325,11 +325,19 @@ def _get_welm_fused_qkv_mx_program(
 
 @torch.compiler.disable
 def _run_welm_fused_qkv_program(
-    program: Any, *args: Any, deferred_launches=None
+    program: Any, *args: Any, deferred_launches=None, exclude_region=None
 ) -> None:
     # The DSL launcher resolves NPU device/stream contexts in Python.
     if deferred_launches is None:
-        program(*args)
+        # Mode 1 must explicitly exclude the immediate QKV launch from SK,
+        # rather than only placing it outside the named attention scope.
+        # scope() is inert during warmup, without SK, and for whole-model SK.
+        with (
+            exclude_region.scope(exclude=True)
+            if exclude_region is not None
+            else nullcontext()
+        ):
+            program(*args)
     else:
         # Regional SK prepares outputs here and launches immediately before FA.
         deferred_launches.append((program, args))
@@ -2664,7 +2672,12 @@ class Qwen2MoeAttention(nn.Module):
             v_cache,
             float(self.k_norm.eps),
         )
-        _run_welm_fused_qkv_program(program, *args, deferred_launches=deferred_launches)
+        _run_welm_fused_qkv_program(
+            program,
+            *args,
+            deferred_launches=deferred_launches,
+            exclude_region=self._npu_flash_region,
+        )
         return (
             q,
             k,
@@ -2796,6 +2809,7 @@ class Qwen2MoeAttention(nn.Module):
             v_cache,
             float(self.k_norm.eps),
             deferred_launches=deferred_launches,
+            exclude_region=self._npu_flash_region,
         )
         return q, k, v, None, None
 
@@ -2927,6 +2941,7 @@ class Qwen2MoeAttention(nn.Module):
             v_cache,
             float(self.k_norm.eps),
             deferred_launches=deferred_launches,
+            exclude_region=self._npu_flash_region,
         )
         return (
             (

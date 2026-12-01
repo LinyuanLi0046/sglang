@@ -559,8 +559,24 @@ class VocabParallelEmbedding(torch.nn.Module):
         symm_alloc = use_symmetric_memory(
             get_tp_group(), disabled=not is_allocation_symmetric()
         )
+        host_allocation = None
+        if (
+            _is_npu
+            and isinstance(self.quant_method, UnquantizedEmbeddingMethod)
+            and self.weight.dtype == torch.bfloat16
+        ):
+            host_allocation = getattr(self.weight, "_host_mapped_npu_allocation", None)
+        if host_allocation is not None:
+            from sglang.srt.hardware_backend.npu.host_embedding_lookup import (
+                host_embedding_lookup,
+            )
+
         if self.tp_size == 1:
             with symm_alloc:
+                if host_allocation is not None:
+                    return host_embedding_lookup(
+                        input_, host_allocation, self.embedding_dim
+                    )
                 return self.quant_method.embedding(self, input_.long())
         if self._use_triton_embedding(input_):
             with symm_alloc:
@@ -583,6 +599,12 @@ class VocabParallelEmbedding(torch.nn.Module):
             self.shard_indices.added_vocab_end_index,
         )
         with symm_alloc:
+            if host_allocation is not None:
+                # Keep the existing original/added vocab mapping, but let the
+                # lookup mask shard misses before reading mapped host memory.
+                return host_embedding_lookup(
+                    masked_input, host_allocation, self.embedding_dim, input_mask
+                )
             output_parallel = self.quant_method.embedding(self, masked_input.long())
         output_parallel.masked_fill_(input_mask.unsqueeze(-1), 0)
         return output_parallel

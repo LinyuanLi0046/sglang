@@ -17,6 +17,7 @@ def _welm_oe_lookup_kernel(
     ids, tokens, history, requests, columns, token_offsets,
     weight0, weight1, weight2, weight3, output,
     ROWS: tl.constexpr, REQUESTS: tl.constexpr, CONTEXT: tl.constexpr,
+    IDS_STRIDE_0: tl.constexpr, IDS_STRIDE_1: tl.constexpr,
     WIDTH: tl.constexpr, VOCAB: tl.constexpr, OE_VOCABS: tl.constexpr,
     SHARDS: tl.constexpr, FUSE_HASH: tl.constexpr, HAS_OFFSETS: tl.constexpr,
     HOST_MAPPED: tl.constexpr, BLOCK_R: tl.constexpr,
@@ -85,7 +86,7 @@ def _welm_oe_lookup_kernel(
                     hashed = (packed * 2654435761).to(tl.uint32)
                     index = _welmv4_u32_remainder(hashed, OE_VOCABS.value[branch]).to(tl.int32)
                 else:
-                    index = tl.load(ids + branch * ROWS + row,
+                    index = tl.load(ids + branch * IDS_STRIDE_0 + row * IDS_STRIDE_1,
                                     mask=row_mask, other=0)
                 org_start = SHARDS.value[branch][0]
                 org_end = SHARDS.value[branch][1]
@@ -140,6 +141,8 @@ def _launch_lookup(
         ids, tokens, history, requests, columns, token_offsets,
         *table_args, output,
         ROWS=rows, REQUESTS=0 if requests is None else requests.numel(),
+        IDS_STRIDE_0=0 if ids is None else ids.stride(0),
+        IDS_STRIDE_1=0 if ids is None else ids.stride(1),
         CONTEXT=0 if history is None else history.shape[1], WIDTH=width,
         VOCAB=int(vocab_size), OE_VOCABS=tuple(oe_vocab_sizes),
         SHARDS=tuple(tuple(s) for s in shards), FUSE_HASH=tokens is not None,

@@ -56,8 +56,10 @@ def welm_oe_lookup(ids, modules):
     from sglang.srt.layers.vocab_parallel_embedding import maybe_detect_oob
     from sglang.srt.layers.welmv4_oe_lookup import welm_oe_lookup_npu
 
+    # Prefill graph IDs may be a capacity slice of a larger [4, Tmax] buffer.
+    # The kernel reads the actual strides without materializing another copy.
     if not (ids.ndim == 2 and ids.shape[0] == 4
-            and ids.dtype in (torch.int32, torch.int64) and ids.is_contiguous()):
+            and ids.dtype in (torch.int32, torch.int64)):
         return None
     shards = _oe_lookup_shards(modules, ids.device)
     if shards is None:

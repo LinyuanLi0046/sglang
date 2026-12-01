@@ -5804,7 +5804,9 @@ class Qwen2MoeModel(nn.Module):
             if hashed_ids is None:
                 return base_hidden_states
             history_num_tokens = hashed_ids.shape[1]
-            if fuse_step:
+            # Lookup accepts IDs from every phase; prefill/MTP keep their
+            # existing hash/history handling instead of the fixed-width hash.
+            if _is_npu:
                 from sglang.srt.layers.welmv4_step_ops import welm_oe_lookup
 
                 emb_ngram_concat = welm_oe_lookup(hashed_ids, oe_embed_modules)

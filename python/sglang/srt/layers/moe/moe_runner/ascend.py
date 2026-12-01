@@ -174,8 +174,10 @@ class AscendRunnerCore(MoeRunnerCore):
             if not torch_npu.npu.get_device_name().startswith("Ascend950"):
                 raise ValueError("WeLM SwigluGroup compilation requires Ascend 950")
             if not hasattr(torch.ops.cann_ops_nn, "swiglu_group"):
+                # CANN 9.2 provides the standard package. CANN 9.1's standalone
+                # installation selects its vendor package through env.sh.
                 package = os.environ.get(
-                    "WELM_SWIGLU_TORCH_PACKAGE", "cann_ops_nn_welm_swiglu91"
+                    "WELM_SWIGLU_TORCH_PACKAGE", "cann_ops_nn"
                 )
                 try:
                     module = import_module(
@@ -184,8 +186,10 @@ class AscendRunnerCore(MoeRunnerCore):
                 except ImportError as exc:
                     raise RuntimeError(
                         "WeLM routed FFN compilation requires the Ascend 950 "
-                        f"SwigluGroup Torch package {package!r}; source the "
-                        "SwigluGroup installation's env.sh before launching"
+                        f"SwigluGroup Torch package {package!r}; source CANN's "
+                        "set_env.sh for the built-in cann_ops_nn package, or "
+                        "source the standalone SwigluGroup installation's "
+                        "env.sh to select its WELM_SWIGLU_TORCH_PACKAGE"
                     ) from exc
                 # Load the original Torch bridge outside FX tracing/capture.
                 module.builder.load()

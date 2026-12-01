@@ -69,6 +69,14 @@ def fused_expert_bias_topk_npu(
     # and expert bias are FP32, so the casts are normally no-ops.
     logits_fp32 = router_logits.to(torch.float32)
     bias_fp32 = expert_bias.to(device=router_logits.device, dtype=torch.float32)
+    norm_type = 0 if scoring_func == "softmax" else 1
+    if (
+        scoring_func == "sigmoid"
+        and not renormalize
+        and _USE_SIGMOID_NO_RENORM_OUTPUT
+    ):
+        norm_type = 3
+
     op_weights, topk_ids, _ = torch.ops.npu.npu_moe_gating_top_k(
         logits_fp32,
         k=top_k,
@@ -77,7 +85,7 @@ def fused_expert_bias_topk_npu(
         group_count=1,
         group_select_mode=0,
         renorm=1 if renormalize else 0,
-        norm_type=0 if scoring_func == "softmax" else 1,
+        norm_type=norm_type,
         out_flag=False,
         routed_scaling_factor=1.0,
         eps=float(1e-20),
@@ -88,18 +96,16 @@ def fused_expert_bias_topk_npu(
         or scoring_func == "softmax"
         or _USE_SIGMOID_NO_RENORM_OUTPUT
     ):
-        # For softmax, renorm=1 makes the op normalize the selected scores. For
-        # sigmoid, the custom MoeGatingTopK extension honors renorm=0 when the
-        # opt-in flag is enabled. In that configuration op_weights already are
-        # the selected un-biased sigmoid scores, so no score recomputation is
-        # needed. Keep the flag disabled with the stock CANN operator because
-        # its sigmoid path always renormalizes selected scores.
+        # Softmax and renormalized sigmoid use the operator weights directly.
+        # For sigmoid without renormalization, the opt-in path uses mainline
+        # norm_type=3, which returns the selected un-biased sigmoid scores.
+        # This requires Ascend 950PR/950DT and an operator with mode 3 support.
         topk_weights = op_weights
     else:
-        # Sigmoid + renormalize=False cannot use op_weights: MoeGatingTopK
-        # normalizes sigmoid weights regardless of the renorm attribute. Avoid
-        # materializing the op's full [M, E] normOut; gather only [M, K] raw
-        # logits and apply the same elementwise sigmoid used by WeLM.
+        # Legacy sigmoid mode 1 always renormalizes selected scores. Keep the
+        # opt-out path on torch.sigmoid for compatibility and numerical
+        # comparison. Gather only [M, K] logits instead of materializing the
+        # operator's full [M, E] normOut.
         selected_logits = torch.gather(
             logits_fp32,
             dim=1,

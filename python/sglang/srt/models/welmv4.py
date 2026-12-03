@@ -994,6 +994,7 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
         self.welm_megamoe_shared_kwargs = None
         self.alt_stream = alt_stream
         self._npu_full_moe_regions = None
+        self._npu_full_moe_transport = None
         if self.tp_size > config.num_experts:
             raise ValueError(
                 f"Tensor parallel size {self.tp_size} is greater than "
@@ -1155,10 +1156,14 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
 
         if self._npu_full_moe_regions is not None:
             return tuple(self._npu_full_moe_regions.values())
-        use_tp_moe = self.npu_whole_model_enabled and isinstance(
+        use_tp_moe = not use_local_ep and isinstance(
             self.experts.dispatcher, AscendTPDispatcher
         )
-        if not (use_local_ep or use_tp_moe):
+        if use_local_ep:
+            dispatcher = self.experts.local_ep_dispatcher
+        elif use_tp_moe:
+            dispatcher = self.experts.dispatcher
+        else:
             dispatcher = self.experts.dispatcher
             if isinstance(dispatcher, MaybeTboDeepEPDispatcher):
                 # Even without TBO, the factory wraps the actual DeepEP dispatcher.
@@ -1211,33 +1216,40 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
             regions["shared"] = NpuCompileRegion(
                 name + ".shared",
                 self._forward_shared_expert,
-                # TP shared experts return partials. Keep their original linear
-                # wrappers; forward() reduces the expert+shared sum exactly once.
-                compile_fn=None if use_tp_moe else self._npu_moe_shared,
+                # Whole-model TP keeps its existing linear wrappers. Regional
+                # TP traces only tensor operations and still returns a partial;
+                # forward() reduces the expert+shared sum exactly once.
+                compile_fn=(
+                    None
+                    if use_tp_moe and self.npu_whole_model_enabled
+                    else self._npu_moe_shared
+                ),
                 external_scope=True,
             )
-            regions["merge"] = NpuCompileRegion(
-                name + ".merge", self._npu_moe_merge, external_scope=True
-            )
-        if not use_tp_moe:
+            if not use_local_ep or self.npu_whole_model_enabled:
+                regions["merge"] = NpuCompileRegion(
+                    name + ".merge", self._npu_moe_merge, external_scope=True
+                )
+        if not use_tp_moe or not self.npu_whole_model_enabled:
             runner_core = self.experts.quant_method.runner.runner_core
             regions["ffn"] = runner_core.enable_welm_compile_region(
-                name + ".routed_ffn", external_scope=True
+                name + ".routed_ffn",
+                external_scope=True,
+                preserve_native_activation=use_tp_moe,
             )
-        # TP routing and activation already use native ops, including the
-        # post-SiLU clamp. Trace that runner directly; the SwigluGroup adapter
-        # is needed for DeepEP's Triton activation, not the TP activation.
-        if not (use_local_ep or use_tp_moe):
+        # Whole-model TP/local EP already trace their native dispatcher. Regional
+        # compilation needs tensor-only adapters, with state handling outside FX.
+        if not self.npu_whole_model_enabled or not (use_local_ep or use_tp_moe):
             regions.update(dispatcher.enable_welm_full_moe_compile(name))
-        # Local EP already uses native init-routing/token-unpermute. The outer
-        # decoder trace includes them and the existing EP AllReduce directly;
-        # it needs neither LL pack nor an LL Buffer/compile adapter.
         self._npu_full_moe_topk = partial(
             fused_topk_npu,
             topk_config=self.topk.topk_config,
             layer_id=self.layer_id,
             routing_executor=regions["route"],
             mapping_executor=regions["mapping"],
+        )
+        self._npu_full_moe_transport = (
+            "local_ep" if use_local_ep else "tp" if use_tp_moe else "low_latency"
         )
         self._npu_full_moe_regions = regions
         return tuple(regions.values())
@@ -1247,8 +1259,9 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
         return torch.mm(hidden_states, weight_t, out_dtype=torch.float32)
 
     def _npu_moe_shared(self, hidden_states):
-        # TP=1 was checked at initialization. Reuse the loaded linear kernels
-        # and activation, without RowParallelLinear's process-group context in FX.
+        # These bias-free linears do not gather/reduce their output. Reuse their
+        # loaded kernels and activation without process-group contexts in FX;
+        # TP returns a partial, while EP uses replicated shared weights.
         shared = self.shared_expert
         gate_up = shared.gate_up_proj.quant_method.apply(
             shared.gate_up_proj, hidden_states, bias=None
@@ -1398,25 +1411,25 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
             forward_batch is None
             or not (
                 forward_batch.forward_mode.is_decode()
-                or (
-                    self.npu_whole_model_enabled
-                    and forward_batch.forward_mode.is_target_verify()
-                )
+                or forward_batch.forward_mode.is_target_verify()
             )
             or get_forward().is_extend_in_batch
-            or (use_welm_local_ep_moe and not self.npu_whole_model_enabled)
             or use_welm_prefill_megamoe
             or (
-                not use_welm_local_ep_moe
-                and get_moe_a2a_backend().is_deepep()
+                self._npu_full_moe_transport == "low_latency"
                 and self._resolve_deepep_mode_for_topk(False) != DeepEPMode.LOW_LATENCY
             )
         ):
             raise RuntimeError(
-                "WeLM full MoE capture requires low-latency Decode, or target "
-                "Decode/Verify with TP, local EP or low-latency dispatch "
-                "in whole-model mode"
+                "WeLM full MoE capture requires target Decode/fixed-width Verify "
+                "with TP, local EP or low-latency dispatch"
             )
+        regional_local_compute = (
+            full_moe is not None
+            and not self.npu_whole_model_enabled
+            and self._npu_full_moe_transport in ("local_ep", "tp")
+        )
+        regional_local_ep = regional_local_compute and use_welm_local_ep_moe
         shared_forward = (
             full_moe.get("shared")
             if full_moe is not None
@@ -1592,6 +1605,7 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
                     and not fuse_shared_this_call
                     and not enable_npu_shared_alt_stream
                     and not enable_npu_megamoe_shared_gate_up_overlap
+                    and not regional_local_compute
                 ):
                     shared_output = shared_forward(hidden_states)
                 if _is_npu:
@@ -1756,53 +1770,68 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
                 experts_output = self.experts.forward_local_ep_partial(
                     hidden_states, topk_output
                 )
-                # Only routed experts are partial across EP ranks. The shared
-                # expert below is fully replicated under DeepEP and must be added
-                # after this sum, otherwise it would be multiplied by EP size.
-                experts_output = (
-                    resolved_moe_ep_group.all_reduce(experts_output)
-                    if resolved_moe_ep_group is not None
-                    else moe_expert_parallel_all_reduce(experts_output)
-                )
             else:
                 experts_output = self.experts(hidden_states, topk_output)
-            if return_components and skip_component_output:
-                if enable_npu_shared_alt_stream:
-                    # This early return hands shared_output to the caller, so it is
-                    # the consumption boundary.
-                    wait_share_stream()
-                return (
-                    experts_output.view(num_tokens, hidden_dim),
-                    experts_output.view(num_tokens, hidden_dim),
-                    shared_output.view(num_tokens, hidden_dim)
-                    if shared_output is not None
-                    else None,
-                )
-            final_hidden_states = experts_output
-            self.last_final_experts_output = None
-            self.last_final_shared_output = None
-            if shared_output is not None:
-                if (
-                    self.layer_id == self.num_hidden_layers - 1
-                    and self.tp_size == 1
-                    and not use_reduce_scatter
-                    and not allow_inplace_expert_shared_merge
-                ):
-                    self.last_final_experts_output = experts_output
-                    self.last_final_shared_output = shared_output
-                if enable_npu_shared_alt_stream:
-                    # Normal inference first consumes shared_output in this add.
-                    wait_share_stream()
-                if full_moe is not None:
-                    final_hidden_states = full_moe["merge"](
-                        final_hidden_states,
-                        shared_output,
-                        allow_inplace_expert_shared_merge,
+            if (
+                regional_local_compute
+                and self.shared_expert is not None
+                and not (moe_a2a_backend.is_deepep() and hidden_states.shape[0] == 0)
+            ):
+                # Start the new TP/local-EP scope at the router. Shared stays on
+                # this stream and inside the same scope, before EP communication.
+                shared_output = shared_forward(hidden_states)
+            with (
+                full_moe["router"].scope(exclude=True)
+                if regional_local_ep
+                else nullcontext()
+            ):
+                if use_welm_local_ep_moe and not use_welm_prefill_megamoe:
+                    # Only routed experts are partial across EP ranks. Reduce
+                    # them before adding the replicated shared output or handing
+                    # separate components to the final-norm caller. Regional
+                    # local EP excludes both this collective and the final add.
+                    experts_output = (
+                        resolved_moe_ep_group.all_reduce(experts_output)
+                        if resolved_moe_ep_group is not None
+                        else moe_expert_parallel_all_reduce(experts_output)
                     )
-                elif allow_inplace_expert_shared_merge:
-                    final_hidden_states.add_(shared_output)
-                else:
-                    final_hidden_states = final_hidden_states + shared_output
+                if return_components and skip_component_output:
+                    if enable_npu_shared_alt_stream:
+                        # This early return hands shared_output to the caller, so it is
+                        # the consumption boundary.
+                        wait_share_stream()
+                    return (
+                        experts_output.view(num_tokens, hidden_dim),
+                        experts_output.view(num_tokens, hidden_dim),
+                        shared_output.view(num_tokens, hidden_dim)
+                        if shared_output is not None
+                        else None,
+                    )
+                final_hidden_states = experts_output
+                self.last_final_experts_output = None
+                self.last_final_shared_output = None
+                if shared_output is not None:
+                    if (
+                        self.layer_id == self.num_hidden_layers - 1
+                        and self.tp_size == 1
+                        and not use_reduce_scatter
+                        and not allow_inplace_expert_shared_merge
+                    ):
+                        self.last_final_experts_output = experts_output
+                        self.last_final_shared_output = shared_output
+                    if enable_npu_shared_alt_stream:
+                        # Normal inference first consumes shared_output in this add.
+                        wait_share_stream()
+                    if full_moe is not None and not regional_local_ep:
+                        final_hidden_states = full_moe["merge"](
+                            final_hidden_states,
+                            shared_output,
+                            allow_inplace_expert_shared_merge,
+                        )
+                    elif allow_inplace_expert_shared_merge:
+                        final_hidden_states.add_(shared_output)
+                    else:
+                        final_hidden_states = final_hidden_states + shared_output
         if (
             self.tp_size > 1
             and not use_reduce_scatter
@@ -6313,8 +6342,8 @@ class WeLMV4MoeForCausalLM(nn.Module):
         ffn_mode = 2 if whole_model else envs.WELM_NPU_SUPERKERNEL_MOE.get()
         if ffn_mode not in (0, 1, 2):
             raise ValueError("WELM_NPU_SUPERKERNEL_MOE must be 0, 1 or 2")
-        # Legacy stage 2 remains Decode-only. Whole-model capture also binds the
-        # same native adapters for fixed-width target Verify.
+        # The target graph runner excludes ragged Verify and draft graphs.
+        # Reuse the same adapters for Decode and fixed-width target Verify.
         full_moe = (
             ffn_mode == 2
             and get_disagg().disaggregation_mode != "prefill"
@@ -6322,6 +6351,7 @@ class WeLMV4MoeForCausalLM(nn.Module):
                 whole_model
                 or capture_forward_mode is None
                 or capture_forward_mode.is_decode()
+                or capture_forward_mode.is_target_verify()
             )
         )
         self.npu_super_kernel_options = (("auto_op_parallel", 1),) if full_moe else ()
@@ -6340,27 +6370,25 @@ class WeLMV4MoeForCausalLM(nn.Module):
                     )
                 )
             if full_moe:
-                use_local_ep = False
-                if whole_model:
-                    executor = layer._welm_dp_executor
-                    if executor is not None:
-                        # Reuse the runtime planner for a pure Decode/Verify
-                        # capture round instead of forcing its transport to LL.
-                        batch_plan = executor.planner.resolve(
-                            has_ordinary_prefill=False,
-                            layer_id=layer.layer_id,
-                            enable_kv_mirror=False,
-                            use_decode_ll_rs_ag=executor.runner_plan.decode_rs_ag_enabled,
-                        )
-                        use_local_ep = (
-                            batch_plan.moe_transport
-                            is WelmMoeTransport.EXPLICIT_AG_LOCAL_SORT_EP_AR
-                        )
-                    else:
-                        use_local_ep = (
-                            layer.mlp.supports_welm_local_ep_moe
-                            and not getattr(layer, "welm_decode_rs_ag_enabled", False)
-                        )
+                executor = layer._welm_dp_executor
+                if executor is not None:
+                    # Reuse the runtime planner for a pure Decode/Verify
+                    # capture round instead of forcing its transport to LL.
+                    batch_plan = executor.planner.resolve(
+                        has_ordinary_prefill=False,
+                        layer_id=layer.layer_id,
+                        enable_kv_mirror=False,
+                        use_decode_ll_rs_ag=executor.runner_plan.decode_rs_ag_enabled,
+                    )
+                    use_local_ep = (
+                        batch_plan.moe_transport
+                        is WelmMoeTransport.EXPLICIT_AG_LOCAL_SORT_EP_AR
+                    )
+                else:
+                    use_local_ep = (
+                        layer.mlp.supports_welm_local_ep_moe
+                        and not getattr(layer, "welm_decode_rs_ag_enabled", False)
+                    )
                 regions.extend(
                     layer.mlp.enable_npu_full_moe_regions(
                         f"welm.layer_{layer_id}.full_moe",

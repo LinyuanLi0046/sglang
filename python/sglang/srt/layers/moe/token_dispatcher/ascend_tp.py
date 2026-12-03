@@ -27,6 +27,15 @@ from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils import get_bool_env_var
 
 
+def _welm_token_unpermute(hidden_states, topk_weights, expanded_row_idx):
+    # Keep raw row_idx_type=0 indices, including -1 for non-local routes.
+    return torch.ops.npu.npu_moe_token_unpermute(
+        permuted_tokens=hidden_states,
+        sorted_indices=expanded_row_idx,
+        probs=topk_weights,
+    )
+
+
 class AscendTPDispatchOutput(NamedTuple):
     hidden_states: torch.Tensor
     hidden_states_scale: Optional[torch.Tensor]
@@ -87,6 +96,7 @@ class AscendTPDispatcher(BaseDispatcher):
         self.num_experts = moe_runner_config.num_experts
         self.top_k = moe_runner_config.top_k
         self._dispatch_output: Optional[AscendTPDispatchOutput] = None
+        self._welm_compile_regions = {}
 
         self.quant_config: Optional[dict] = None
 
@@ -134,10 +144,21 @@ class AscendTPDispatcher(BaseDispatcher):
                 f"Unsupported ascend_dispatcher_output_dtype: {self.ascend_dispatcher_output_dtype}"
             )
 
-    def dispatch(
-        self, hidden_states: torch.Tensor, topk_output: TopKOutput
-    ) -> AscendTPDispatchOutput:
-        topk_weights, topk_ids, _ = topk_output
+    def enable_welm_full_moe_compile(self, name: str):
+        """Compile tensor routing inside the model-owned full-MoE scope."""
+        from sglang.srt.hardware_backend.npu.compile_backend import NpuCompileRegion
+
+        if not self._welm_compile_regions:
+            self._welm_compile_regions = {
+                key: NpuCompileRegion(name + "." + key, fn, external_scope=True)
+                for key, fn in {
+                    "dispatch": self._dispatch_tensors,
+                    "combine": _welm_token_unpermute,
+                }.items()
+            }
+        return self._welm_compile_regions
+
+    def _dispatch_tensors(self, hidden_states, topk_weights, topk_ids):
         # BF16 finalize routing supports FP32 scales and accumulates in FP32.
         # Preserve router precision instead of truncating the weights to BF16.
         if not (
@@ -160,6 +181,33 @@ class AscendTPDispatcher(BaseDispatcher):
             self.num_experts,
             top_k,
         )
+        return (
+            permuted_hidden_states,
+            expanded_row_idx,
+            expert_tokens,
+            hidden_states_scale,
+            topk_weights,
+            topk_ids,
+        )
+
+    def dispatch(
+        self, hidden_states: torch.Tensor, topk_output: TopKOutput
+    ) -> AscendTPDispatchOutput:
+        topk_weights, topk_ids, _ = topk_output
+        region = self._welm_compile_regions.get("dispatch")
+        dispatch = (
+            region
+            if region is not None and region.is_active
+            else self._dispatch_tensors
+        )
+        (
+            permuted_hidden_states,
+            expanded_row_idx,
+            expert_tokens,
+            hidden_states_scale,
+            topk_weights,
+            topk_ids,
+        ) = dispatch(hidden_states, topk_weights, topk_ids)
 
         self._dispatch_output = AscendTPDispatchOutput(
             hidden_states=permuted_hidden_states,
@@ -178,13 +226,22 @@ class AscendTPDispatcher(BaseDispatcher):
 
         dispatch_out = self._dispatch_output
 
-        # The finalizer (possibly wrapped with TP all‑gather) does all the work.
-        final_hidden_states = self.finalize._finalize_routing(
-            combine_input.hidden_states,
-            topk_weights=dispatch_out.topk_weights,
-            expanded_row_idx=dispatch_out.expanded_row_idx,
-            topk_ids=dispatch_out.topk_ids,
-        )
+        region = self._welm_compile_regions.get("combine")
+        if region is not None and region.is_active:
+            # Use raw indices: the full-MoE BF16 path has no skip or bias input.
+            final_hidden_states = region(
+                combine_input.hidden_states,
+                dispatch_out.topk_weights,
+                dispatch_out.expanded_row_idx,
+            )
+        else:
+            # Preserve the ordinary finalizer, including GGUF's TP all-gather.
+            final_hidden_states = self.finalize._finalize_routing(
+                combine_input.hidden_states,
+                topk_weights=dispatch_out.topk_weights,
+                expanded_row_idx=dispatch_out.expanded_row_idx,
+                topk_ids=dispatch_out.topk_ids,
+            )
 
         self._dispatch_output = None
         return final_hidden_states
@@ -215,6 +272,7 @@ class AscendLocalEPDispatcher(BaseDispatcher):
         self.top_k = moe_runner_config.top_k
         self.first_expert_idx = first_expert_idx
         self.last_expert_idx = last_expert_idx
+        self._welm_compile_regions = {}
 
         if not 0 <= first_expert_idx < last_expert_idx <= self.num_experts:
             raise ValueError(
@@ -273,10 +331,21 @@ class AscendLocalEPDispatcher(BaseDispatcher):
                 f"{self.ascend_dispatcher_output_dtype}"
             )
 
-    def dispatch(
-        self, hidden_states: torch.Tensor, topk_output: TopKOutput
-    ) -> AscendLocalEPDispatchOutput:
-        topk_weights, topk_ids, _ = topk_output
+    def enable_welm_full_moe_compile(self, name: str):
+        """Compile tensor routing without capturing an EP collective."""
+        from sglang.srt.hardware_backend.npu.compile_backend import NpuCompileRegion
+
+        if not self._welm_compile_regions:
+            self._welm_compile_regions = {
+                key: NpuCompileRegion(name + "." + key, fn, external_scope=True)
+                for key, fn in {
+                    "dispatch": self._dispatch_tensors,
+                    "combine": _welm_token_unpermute,
+                }.items()
+            }
+        return self._welm_compile_regions
+
+    def _dispatch_tensors(self, hidden_states, topk_weights, topk_ids):
         if not (
             self.ascend_dispatcher_output_dtype == DispatcherOutputDtype.BF16
             and hidden_states.dtype == torch.bfloat16
@@ -300,6 +369,31 @@ class AscendLocalEPDispatcher(BaseDispatcher):
             self.num_experts,
             topk_weights.shape[-1],
         )
+        return (
+            permuted_hidden_states,
+            expanded_row_idx,
+            expert_tokens,
+            hidden_states_scale,
+            topk_weights,
+        )
+
+    def dispatch(
+        self, hidden_states: torch.Tensor, topk_output: TopKOutput
+    ) -> AscendLocalEPDispatchOutput:
+        topk_weights, topk_ids, _ = topk_output
+        region = self._welm_compile_regions.get("dispatch")
+        dispatch = (
+            region
+            if region is not None and region.is_active
+            else self._dispatch_tensors
+        )
+        (
+            permuted_hidden_states,
+            expanded_row_idx,
+            expert_tokens,
+            hidden_states_scale,
+            topk_weights,
+        ) = dispatch(hidden_states, topk_weights, topk_ids)
 
         return AscendLocalEPDispatchOutput(
             hidden_states=permuted_hidden_states,
@@ -315,8 +409,12 @@ class AscendLocalEPDispatcher(BaseDispatcher):
         # outside this rank's active expert range. Regbase token_unpermute
         # skips them before loading expert outputs or applying probabilities;
         # replacing -1 with abs()/clamp() would incorrectly include a route.
-        return torch.ops.npu.npu_moe_token_unpermute(
-            permuted_tokens=combine_input.hidden_states,
-            sorted_indices=combine_input.expanded_row_idx,
-            probs=combine_input.topk_weights,
+        region = self._welm_compile_regions.get("combine")
+        combine = (
+            region if region is not None and region.is_active else _welm_token_unpermute
+        )
+        return combine(
+            combine_input.hidden_states,
+            combine_input.topk_weights,
+            combine_input.expanded_row_idx,
         )

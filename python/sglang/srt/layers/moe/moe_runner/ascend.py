@@ -136,20 +136,26 @@ class AscendRunnerCore(MoeRunnerCore):
             else:
                 self.activation = inner
 
-    def enable_welm_compile_region(self, name: str, *, external_scope: bool = False):
+    def enable_welm_compile_region(
+        self,
+        name: str,
+        *,
+        external_scope: bool = False,
+        preserve_native_activation: bool = False,
+    ):
         """Bind the WeLM FFN region without changing the ordinary runner path."""
         if self._welm_compile_region is not None:
             return self._welm_compile_region
 
         w13_kernel = self.config.layer.w13_kernel
         w2_kernel = self.config.layer.w2_kernel
-        use_swiglu_group = isinstance(w13_kernel, NPUUnquantMoEMethod) and isinstance(
+        is_unquant = isinstance(w13_kernel, NPUUnquantMoEMethod) and isinstance(
             w2_kernel, NPUUnquantMoEMethod
         )
         is_mxfp8 = isinstance(w13_kernel, NPUMXFP8MoEMethod) and isinstance(
             w2_kernel, NPUMXFP8MoEMethod
         )
-        if not (use_swiglu_group or is_mxfp8):
+        if not (is_unquant or is_mxfp8):
             raise ValueError(
                 "WeLM routed FFN regional compilation supports unquantized "
                 "and MXFP8 Ascend GMMs only"
@@ -161,6 +167,12 @@ class AscendRunnerCore(MoeRunnerCore):
 
             # Resolve the lazy dtype before entering a fullgraph FX trace.
             _require_e8m0_dtype()
+        # Pure-TP full-MoE regions can compile the native activation, including
+        # its post-SiLU clamp. DeepEP's Triton activation still needs SwigluGroup.
+        use_swiglu_group = is_unquant and not (
+            preserve_native_activation
+            and isinstance(self.activation, (NPUSwiglu, NPUSwigluStepAndMul))
+        )
         if use_swiglu_group:
             # DeepEP's existing activation does not apply the configured clamp.
             # A TP post-SiLU clamp cannot be replaced by SwigluGroup's pre-clamp.

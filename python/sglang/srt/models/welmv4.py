@@ -37,6 +37,7 @@ from sglang.srt.layers.linear import (
     RowParallelLinear,
 )
 from sglang.srt.layers.logits_processor import (
+    LogitsMetadata,
     LogitsProcessor,
     extend_reads_input_logprobs,
 )
@@ -1331,6 +1332,10 @@ class WelmDecoderLayer(nn.Module):
         return hidden, residual
 
 
+class _MirrorTailLogitsMetadata(LogitsMetadata):
+    """The decoder already selected each request's final hidden row."""
+
+
 class WelmLogitsProcessor(LogitsProcessor):
     def _get_pruned_states(
         self,
@@ -1340,9 +1345,8 @@ class WelmLogitsProcessor(LogitsProcessor):
         logits_metadata,
     ):
         if (
-            logits_metadata.forward_mode.is_extend_without_speculative()
-            and not logits_metadata.extend_return_logprob
-            and hidden_states.shape[0] == logits_metadata.extend_seq_lens.numel()
+            isinstance(logits_metadata, _MirrorTailLogitsMetadata)
+            and logits_metadata.forward_mode.is_extend_without_speculative()
         ):
             return (
                 hidden_states,
@@ -1755,7 +1759,7 @@ class WelmModel(nn.Module):
                 )[0]
         if previous_sharded and rows:
             hidden = attn_tp_gather(hidden, owned=True)[:rows]
-        return hidden
+        return hidden, tail is not None
 
 
 class WeLMV4MoeForCausalLM(nn.Module):
@@ -1798,8 +1802,15 @@ class WeLMV4MoeForCausalLM(nn.Module):
         input_embeds=None,
         pp_proxy_tensors=None,
     ):
-        hidden = self.model(input_ids, positions, forward_batch, input_embeds)
-        return self.logits_processor(input_ids, hidden, self.lm_head, forward_batch)
+        hidden, selected_tail = self.model(
+            input_ids, positions, forward_batch, input_embeds
+        )
+        metadata = (
+            _MirrorTailLogitsMetadata.from_forward_batch(forward_batch)
+            if selected_tail
+            else forward_batch
+        )
+        return self.logits_processor(input_ids, hidden, self.lm_head, metadata)
 
     @torch.no_grad()
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):

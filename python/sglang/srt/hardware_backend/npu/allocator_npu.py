@@ -62,6 +62,32 @@ class NPUPagedTokenToKVPoolAllocator(PagedTokenToKVPoolAllocator):
         if num_new_pages_item > len(self.free_pages):
             return None
 
+        out_indices = self._alloc_extend_indices(
+            prefix_lens,
+            prefix_lens_cpu,
+            seq_lens,
+            seq_lens_cpu,
+            last_loc,
+            extend_num_tokens,
+            num_new_pages_item,
+        )
+
+        if self.debug_mode:
+            assert len(torch.unique(out_indices)) == len(out_indices)
+
+        self.free_pages = self.free_pages[num_new_pages_item:]
+        return out_indices
+
+    def _alloc_extend_indices(
+        self,
+        prefix_lens,
+        prefix_lens_cpu,
+        seq_lens,
+        seq_lens_cpu,
+        last_loc,
+        extend_num_tokens,
+        num_new_pages_item,
+    ):
         from sgl_kernel_npu.operators.mem_cache import alloc_extend_indices
 
         out_indices = torch.empty(
@@ -95,10 +121,6 @@ class NPUPagedTokenToKVPoolAllocator(PagedTokenToKVPoolAllocator):
                 self.device,
             )
 
-        if self.debug_mode:
-            assert len(torch.unique(out_indices)) == len(out_indices)
-
-        self.free_pages = self.free_pages[num_new_pages_item:]
         return out_indices
 
     def alloc_decode(
@@ -153,3 +175,68 @@ class NPUPagedTokenToKVPoolAllocator(PagedTokenToKVPoolAllocator):
 
         if self.debug_mode:
             assert len(torch.unique(self.free_pages)) == len(self.free_pages)
+
+
+class WelmPagedTokenToKVPoolAllocator(NPUPagedTokenToKVPoolAllocator):
+    def _alloc_extend_indices(
+        self,
+        prefix_lens,
+        prefix_lens_cpu,
+        seq_lens,
+        seq_lens_cpu,
+        last_loc,
+        extend_num_tokens,
+        num_new_pages_item,
+    ):
+        from sglang.kernels.welm_kernels_npu.allocator import (
+            NPU_ALLOC_EXTEND_BLOCK_SIZE,
+            NPU_ALLOC_EXTEND_MAX_BATCH_SIZE,
+            alloc_extend_kernel_npu,
+        )
+
+        bs = prefix_lens.shape[0]
+        if bs == 0:
+            return torch.empty(0, dtype=torch.int32, device=self.device)
+        # tl.arange(0, PAGE_SIZE) requires a power-of-two tile.
+        if bs <= NPU_ALLOC_EXTEND_MAX_BATCH_SIZE and self.page_size.bit_count() == 1:
+            out_indices = torch.empty(
+                (extend_num_tokens,),
+                dtype=torch.int64,
+                device=self.device,
+            )
+            extend_lens_cpu = seq_lens_cpu - prefix_lens_cpu
+            max_extend_per_request = int(extend_lens_cpu.max().item())
+            num_token_chunks = max(
+                1,
+                (max_extend_per_request + NPU_ALLOC_EXTEND_BLOCK_SIZE - 1)
+                // NPU_ALLOC_EXTEND_BLOCK_SIZE,
+            )
+            alloc_extend_kernel_npu[(bs, num_token_chunks)](
+                prefix_lens,
+                seq_lens,
+                last_loc,
+                self.free_pages,
+                out_indices,
+                num_new_pages_item,
+                MAX_BATCH_SIZE=NPU_ALLOC_EXTEND_MAX_BATCH_SIZE,
+                PAGE_SIZE=self.page_size,
+                BLOCK_SIZE=NPU_ALLOC_EXTEND_BLOCK_SIZE,
+            )
+
+        else:
+            out_indices = torch.empty(
+                (extend_num_tokens,),
+                dtype=torch.int32,
+                device=self.device,
+            )
+            alloc_extend_naive(
+                prefix_lens,
+                seq_lens,
+                last_loc,
+                self.free_pages,
+                out_indices,
+                self.page_size,
+                self.device,
+            )
+
+        return out_indices.int()

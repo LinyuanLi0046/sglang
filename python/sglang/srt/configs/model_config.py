@@ -1048,10 +1048,19 @@ class ModelConfig:
         self.is_local_attention_model = is_local_attention_model(
             self.hf_config.architectures
         )
-        self.use_ngram_embedding = getattr(self.hf_config, "use_ngram_embedding", False)
-        self.ngram_embedding_n = (
-            self.hf_config.ngram_embedding_n if self.use_ngram_embedding else 0
-        )
+        if "WeLMV4MoeForCausalLM" in self.hf_config.architectures:
+            grams = getattr(self.hf_config, "oe_grams", ()) or ()
+            self.use_ngram_embedding = bool(
+                grams and getattr(self.hf_config, "oe_vocab_sizes", ())
+            )
+            self.ngram_embedding_n = max(grams, default=0)
+        else:
+            self.use_ngram_embedding = getattr(
+                self.hf_config, "use_ngram_embedding", False
+            )
+            self.ngram_embedding_n = (
+                self.hf_config.ngram_embedding_n if self.use_ngram_embedding else 0
+            )
         self.use_engram = bool(getattr(self.hf_config, "engram_layer_ids", ()))
         self._derive_multimodal_cuda_graph_support(enable_multimodal)
         self.dtype = _get_and_verify_dtype(self.hf_text_config, dtype)
@@ -1479,6 +1488,12 @@ class ModelConfig:
                     )
                 )
 
+        if (
+            self.is_hybrid_swa
+            and "WeLMV4MoeForCausalLM" in self.hf_config.architectures
+        ):
+            self.is_hybrid_swa = bool(self.swa_attention_layer_ids)
+
         self.has_attention_sinks = self._detect_attention_sinks()
 
         self.is_hybrid_swa_compress = self.hf_config.architectures[0] in [
@@ -1517,6 +1532,8 @@ class ModelConfig:
         attention.  Not every hybrid-SWA model uses them.
         """
         archs = self.hf_config.architectures or []
+        if "WeLMV4MoeForCausalLM" in archs:
+            return any(getattr(self.hf_text_config, "enable_attn_sink_layerwise", ()))
         if any(a in SWA_SINK_ARCHS for a in archs):
             return True
 
@@ -3066,6 +3083,7 @@ def _is_listed_hybrid_swa_model(
     hf_text_config: Optional[PretrainedConfig] = None,
 ):
     hybrid_swa_archs = {
+        "WeLMV4MoeForCausalLM",
         "BeamForCausalLM",
         "Llama4ForConditionalGeneration",
         "DeepseekV4ForCausalLM",
@@ -3110,11 +3128,107 @@ def _is_listed_hybrid_swa_model(
     return False
 
 
+def _get_welmv4_full_window_limit(
+    hf_text_config: PretrainedConfig,
+    context_len: Optional[int],
+) -> Optional[int]:
+    """Return the smallest configured limit that makes a window effectively full."""
+
+    candidates = (
+        context_len,
+        getattr(hf_text_config, "sliding_window", None),
+        getattr(hf_text_config, "max_position_embeddings", None),
+    )
+    valid = [int(value) for value in candidates if value is not None and int(value) > 0]
+    return min(valid) if valid else None
+
+
+def get_welmv4_layerwise_sliding_windows(
+    hf_text_config: PretrainedConfig,
+    context_len: Optional[int] = None,
+    *,
+    num_layers: Optional[int] = None,
+    layer_offset: int = 0,
+) -> List[int]:
+    """Normalize active WeLM layer windows to SGLang's left-history convention.
+
+    WeLM checkpoint values include the current token.  A positive value smaller
+    than the effective full-attention limit is a real SWA window and is returned
+    as ``raw_window - 1``.  Full-attention layers are returned as ``-1``.
+
+    ``layer_offset`` is intentionally explicit so a future NextN worker can read
+    configuration index ``target_layer_count + local_layer_id`` while retaining
+    local layer IDs for its own KV pool.  The current target model uses offset 0.
+    """
+
+    if num_layers is None:
+        num_layers = int(getattr(hf_text_config, "num_hidden_layers", 0) or 0)
+    if num_layers < 0:
+        raise ValueError("WeLMv4 num_layers must be non-negative.")
+    if layer_offset < 0:
+        raise ValueError("WeLMv4 layer_offset must be non-negative.")
+
+    raw_windows = getattr(hf_text_config, "sliding_window_size_layerwise", None) or []
+    if not raw_windows:
+        return [-1] * num_layers
+
+    required_windows = layer_offset + num_layers
+    if len(raw_windows) < required_windows:
+        raise ValueError(
+            "WeLMv4 sliding_window_size_layerwise does not cover all active "
+            f"layers: need at least {required_windows} entries for "
+            f"layer_offset={layer_offset}, num_layers={num_layers}, but got "
+            f"{len(raw_windows)}."
+        )
+
+    full_window_limit = _get_welmv4_full_window_limit(hf_text_config, context_len)
+    normalized = []
+    for config_layer_id in range(layer_offset, required_windows):
+        raw_window = raw_windows[config_layer_id]
+        if raw_window is None:
+            normalized.append(-1)
+            continue
+        try:
+            raw_window = int(raw_window)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(
+                "WeLMv4 sliding_window_size_layerwise entries must be integers "
+                f"or None, but index {config_layer_id} is {raw_window!r}."
+            ) from exc
+
+        is_swa = raw_window > 0 and (
+            full_window_limit is None or raw_window < full_window_limit
+        )
+
+        # RadixAttention currently canonicalizes a zero left-history window to
+        # full attention (``sliding_window_size or -1``).  Reject checkpoint
+        # span 1 when it is a real SWA window instead of classifying its KV
+        # ownership as SWA while the attention operator interprets it as Full.
+        if is_swa and raw_window == 1:
+            raise ValueError(
+                "WeLMv4 sliding_window_size_layerwise cannot contain 1: "
+                "SGLang cannot represent a sliding window with zero history. "
+                f"Invalid entry at index {config_layer_id}."
+            )
+
+        normalized.append(raw_window - 1 if is_swa else -1)
+
+    return normalized
+
+
 def get_hybrid_layer_ids(
     model_architectures: List[str],
     hf_text_config: PretrainedConfig,
 ):
     num_hidden_layers = hf_text_config.num_hidden_layers
+    if "WeLMV4MoeForCausalLM" in model_architectures:
+        windows = get_welmv4_layerwise_sliding_windows(
+            hf_text_config, context_len=getattr(hf_text_config, "context_len", None)
+        )
+        return (
+            [i for i, window in enumerate(windows) if window >= 0],
+            [i for i, window in enumerate(windows) if window < 0],
+        )
     if "Llama4ForConditionalGeneration" in model_architectures:
         swa_attention_layer_ids = [
             i for i in range(num_hidden_layers) if (i + 1) % 4 != 0

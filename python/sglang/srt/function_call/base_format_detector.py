@@ -171,6 +171,10 @@ class BaseFormatDetector(ABC):
         if not hasattr(self, "_tool_indices"):
             self._tool_indices = self._get_tool_indices(tools)
 
+        forward_unknown = (
+            envs.SGLANG_ENABLE_WELM_SERVICE_PATCH.get()
+            and envs.SGLANG_FORWARD_UNKNOWN_TOOLS.get()
+        )
         flags = Allow.ALL if self.current_tool_name_sent else Allow.ALL & ~Allow.STR
 
         try:
@@ -219,7 +223,7 @@ class BaseFormatDetector(ABC):
                 )
 
                 # Validate tool name if present
-                if "name" in obj and obj["name"] not in self._tool_indices:
+                if "name" in obj and obj["name"] not in self._tool_indices and not forward_unknown:
                     # Invalid tool name - reset state
                     self._buffer = ""
                     self.current_tool_id = -1
@@ -249,7 +253,7 @@ class BaseFormatDetector(ABC):
             if not self.current_tool_name_sent:
                 function_name = current_tool_call.get("name")
 
-                if function_name and function_name in self._tool_indices:
+                if function_name and (function_name in self._tool_indices or forward_unknown):
                     # If this is a new tool (current_tool_id was -1), initialize it
                     if self.current_tool_id == -1:
                         self.current_tool_id = 0

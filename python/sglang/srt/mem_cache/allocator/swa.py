@@ -55,6 +55,7 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
         kvcache: BaseSWAKVPool,
         need_sort: bool,
         req_to_token_pool=None,
+        paged_allocator_cls=None,
     ):
         assert isinstance(kvcache, BaseSWAKVPool)
         self._size_full = size
@@ -82,7 +83,7 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
                 need_sort,
             )
         else:
-            platform_allocator_cls = current_platform.get_paged_allocator_cls()
+            platform_allocator_cls = paged_allocator_cls or current_platform.get_paged_allocator_cls()
             if platform_allocator_cls is not None:
                 PagedTokenToKVPoolAllocatorClass = platform_allocator_cls
             elif _is_npu:

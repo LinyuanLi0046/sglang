@@ -230,6 +230,10 @@ class Schedule(msgspec.Struct):
             ),
         ),
     ] = None
+    disable_swa_chunk_cap: A[
+        bool,
+        Arg(help="Use the configured SWA/full token ratio instead of the request cap."),
+    ] = False
     disable_hybrid_swa_memory: A[
         bool, Arg(help="Disable the hybrid SWA memory pool.", resolvable=True)
     ] = False

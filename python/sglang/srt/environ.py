@@ -951,6 +951,7 @@ class Envs:
     # ===================================================================
     # Tool calling and native web search
     # ===================================================================
+    SGLANG_ENABLE_WELM_SERVICE_PATCH = EnvBool(False)
     SGLANG_FORWARD_UNKNOWN_TOOLS = EnvBool(False)
     # Native web search (Exa). EXA_API_KEY is the vendor BYOK credential
     # (kept as-is, not renamed to SGLANG_*); the SGLANG_EXA_* knobs tune the

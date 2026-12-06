@@ -212,6 +212,12 @@ def create_ascend_backend(runner):
     )
 
     config = runner.model_config.hf_config
+    if "WeLMV4MoeForCausalLM" in (getattr(config, "architectures", None) or ()):
+        from sglang.srt.hardware_backend.npu.attention.welm_flash import (
+            WelmFlashBackend,
+        )
+
+        return WelmFlashBackend(runner)
     if is_deepseek_dsa(config) and get_dsa_index_kpool(config) > 1:
         from sglang.srt.hardware_backend.npu.attention.ascend_dsa_backend import (
             AscendDSAAttnBackend,

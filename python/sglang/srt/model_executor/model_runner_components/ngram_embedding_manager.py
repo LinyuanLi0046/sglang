@@ -85,7 +85,7 @@ class NgramEmbeddingManager:
         if use_ngram_embedding:
             from sglang.srt.layers.n_gram_embedding import NgramEmbedding
 
-            if _is_npu:
+            if _is_npu and "WeLMV4MoeForCausalLM" not in (getattr(model_config.hf_config, "architectures", None) or ()):
                 use_ngram_embedding = any(
                     isinstance(module, NgramEmbedding) for module in model.modules()
                 )

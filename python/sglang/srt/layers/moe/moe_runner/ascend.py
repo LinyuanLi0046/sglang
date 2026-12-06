@@ -33,6 +33,7 @@ from sglang.srt.hardware_backend.npu.moe.routing import (
 )
 from sglang.srt.hardware_backend.npu.quantization.moe_methods import (
     NPUMXFP8MoEMethod,
+    NPUUnquantMoEMethod,
     NPUW4A4MXFP4MoEMethod,
     NPUW4A8Int8MoEMethod,
     NPUW4A8MXFP4MoEMethod,
@@ -178,7 +179,14 @@ class AscendRunnerCore(MoeRunnerCore):
         )
 
         # W13 decides fusion; W2 determines the separate activation's format.
-        if _uses_fused_gmm1(config.layer.w13_kernel, config):
+        self._welm_step_clamp = (
+            config.gemm1_clamp_limit is not None
+            and config.activation == "silu"
+            and isinstance(kernel, (NPUMXFP8MoEMethod, NPUUnquantMoEMethod))
+            and "WeLMV4MoeForCausalLM"
+            in (process_model_config().hf_config.architectures or ())
+        )
+        if not self._welm_step_clamp and _uses_fused_gmm1(config.layer.w13_kernel, config):
             # Fused methods (MXFP8, W4A8, and no-A2A W4A4) fold
             # gate/up + swiglu + requant into gmm1, so there is no separate
             # activation step — run() skips it. Left None on purpose so that
@@ -187,6 +195,9 @@ class AscendRunnerCore(MoeRunnerCore):
             # for each transport: routing may quantize the input, while BF16
             # dispatcher output is quantized before gmm1 when scales are absent.
             self.activation = None
+        elif self._welm_step_clamp:
+            # W2's existing dynamic MX quantizer accepts the clamped BF16 activation.
+            self.activation = NPUSwigluStepAndMul(config.gemm1_clamp_limit)
         elif (
             isinstance(kernel, (NPUW4A8MXFP4MoEMethod, NPUMXFP8MoEMethod))
             and config.swiglu_limit is not None
@@ -291,7 +302,7 @@ class AscendRunnerCore(MoeRunnerCore):
 
         w13_kernel = self.config.layer.w13_kernel
 
-        if _uses_fused_gmm1(w13_kernel, self.config):
+        if not self._welm_step_clamp and _uses_fused_gmm1(w13_kernel, self.config):
             # --- w13 projection + activation, fused into one kernel ---
             # The fused gmm1 returns activations already requantised for gmm2,
             # so there is no separate activation step to run.
@@ -450,7 +461,7 @@ def pre_permute_ascend_ops_to_ascend(
     mode = dispatch_output.exec_mode
     if mode == "alltoallv":
         return _pre_permute_alltoallv(dispatch_output, runner_config, running_state)
-    if mode == "allgather":
+    if mode in ("allgather", "local_sort"):
         return _pre_permute_allgather(dispatch_output, runner_config, running_state)
     if mode == "fused_op":
         from sglang.srt.layers.moe.token_dispatcher.ascend_ops import _MegaMoEState
@@ -553,8 +564,15 @@ def _pre_permute_allgather(
     topk_ids = dispatch_output.topk_ids
     first_expert = runner_config.moe_ep_rank * num_local_experts
     last_expert = first_expert + num_local_experts
-    is_local = (topk_ids >= first_expert) & (topk_ids < last_expert)
-    topk_weights = dispatch_output.topk_weights.masked_fill(~is_local, 0)
+    topk_weights = dispatch_output.topk_weights
+    if dispatch_output.exec_mode == "local_sort":
+        # InitRouting's row_idx_type=0 leaves -1 for routes off this rank.
+        # The regbase unpermute skips them independently of their probabilities.
+        if dispatch_output.quant_mode != -1:
+            topk_weights = topk_weights.to(dispatch_output.hidden_states.dtype)
+    else:
+        is_local = (topk_ids >= first_expert) & (topk_ids < last_expert)
+        topk_weights = topk_weights.masked_fill(~is_local, 0)
 
     routed = npu_moe_init_routing(
         dispatch_output.hidden_states,

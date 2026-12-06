@@ -330,6 +330,11 @@ class AscendOpsDispatcher(BaseDispatcher):
 
     # Decode (MC2 low latency)
 
+    def dispatch_low_latency(self, hidden_states, topk_output, *, padded_bs):
+        """Dispatch an explicitly selected layer with a common MC2 capacity."""
+        weights, ids, _ = topk_output
+        return self._dispatch_mc2(hidden_states, ids, weights, padded_bs, "low_latency")
+
     def _dispatch_low_latency(self, hidden_states, topk_weights, topk_ids):
         num_tokens = hidden_states.shape[0]
         pad_bs = envs.SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK.get()
@@ -574,6 +579,21 @@ class AscendOpsDispatcher(BaseDispatcher):
                 f"expected {row_sizes[rank]}"
             )
         return row_sizes
+
+    def dispatch_replicated(self, hidden_states, topk_output):
+        """Sort already replicated rows within this rank's expert range."""
+        weights, ids, _ = topk_output
+        return AscendOpsDispatchOutput(
+            hidden_states=hidden_states,
+            hidden_states_scale=None,
+            topk_weights=weights,
+            topk_ids=ids,
+            expert_tokens=None,
+            group_list_type=1,
+            exec_mode="local_sort",
+            quant_mode=self._quant_mode("routing", "low_latency"),
+            forward_state=_AllGatherState(self.tp_group, [], hidden_states.dtype),
+        )
 
     def _dispatch_allgather(self, hidden_states, topk_weights, topk_ids, group):
         """Gather the full batch on every TP rank."""

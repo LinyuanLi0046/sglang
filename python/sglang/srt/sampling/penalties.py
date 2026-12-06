@@ -25,6 +25,7 @@ from typing import TYPE_CHECKING, Dict, List, NamedTuple, Optional, Sequence, Tu
 import numpy as np
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.utils.device import (
     async_h2d_tensor,
     get_compiler_backend,
@@ -128,6 +129,9 @@ class PenaltyStatePool:
     def __init__(self, vocab_size: int, device):
         self.vocab_size = vocab_size
         self.device = device
+        self.welm_enabled = envs.SGLANG_ENABLE_WELM_SERVICE_PATCH.get()
+        self.welm_frequency = None
+        self.welm_frequency_initialized = False
         self.num_indices = 0
         self.free_indices: List[int] = []
         self.kinds: List[int] = []
@@ -153,6 +157,20 @@ class PenaltyStatePool:
             kinds = _penalty_kinds(req.sampling_params)
             if not kinds:
                 continue
+            if (
+                self.welm_enabled
+                and not self.welm_frequency_initialized
+                and kinds & _FREQUENCY
+            ):
+                from sglang.srt.sampling.welm_frequency_penalty import (
+                    WelmFrequencyPenalty,
+                )
+
+                patch = WelmFrequencyPenalty(self.vocab_size, self.device)
+                if patch.weighted or patch.mask is not None:
+                    self.welm_frequency = patch
+                    patch.resize(self.tables.counts)
+                self.welm_frequency_initialized = True
             if self.free_indices:
                 index = self.free_indices.pop()
                 self.kinds[index] = kinds
@@ -194,6 +212,8 @@ class PenaltyStatePool:
             self.free_indices.clear()
             self.kinds.clear()
             self.tables = self._empty_tables()
+            if self.welm_frequency is not None:
+                self.welm_frequency.counts = None
 
     def _flush(self) -> None:
         capacity, stop_width = self.tables.stop_token_ids.shape
@@ -212,6 +232,8 @@ class PenaltyStatePool:
                 params=params,
                 stop_token_ids=grown(tables.stop_token_ids, self.vocab_size),
             )
+            if self.welm_frequency is not None:
+                self.welm_frequency.resize(self.tables.counts)
         needed_stop_width = max(
             (len(p.stop_token_ids) for p in self.pending_params.values()), default=0
         )
@@ -256,6 +278,26 @@ class PenaltyStatePool:
             np.repeat(history_indices_cpu, lens_cpu),
             np.fromiter((t for h in histories for t in h), np.int64, num_replays),
         ]
+        weighted_history = (
+            num_replays
+            and self.welm_frequency is not None
+            and self.welm_frequency.weighted
+        )
+        if weighted_history:
+            replay_weights = np.concatenate(
+                [
+                    1
+                    + np.maximum(
+                        np.arange(1, length + 1, dtype=np.int32)
+                        - self.welm_frequency.start,
+                        0,
+                    )
+                    // self.welm_frequency.offset
+                    for length in lens_cpu
+                    if length
+                ]
+            )
+            segments.append(replay_weights)
         self.pending_params.clear()
         self.pending_init.clear()
         block = async_h2d_tensor(
@@ -270,6 +312,7 @@ class PenaltyStatePool:
             lens,
             replay_indices,
             replay_tokens,
+            *extra,
         ) = block.split([s.size for s in segments])
 
         if params:
@@ -278,12 +321,19 @@ class PenaltyStatePool:
             tables.stop_token_ids[param_indices] = stop_token_ids.view(len(params), -1)
         if histories:
             tables.counts.index_fill_(0, history_indices, 0)
+            if self.welm_frequency is not None:
+                self.welm_frequency.reset(history_indices)
             tables.lens.index_copy_(0, history_indices, lens.to(torch.int32))
         if num_replays:
             tables.counts.index_put_(
                 (replay_indices, replay_tokens),
                 torch.ones(len(replay_indices), dtype=torch.int32, device=self.device),
                 accumulate=True,
+            )
+
+        if weighted_history:
+            self.welm_frequency.counts.index_put_(
+                (replay_indices, replay_tokens), extra[0].int(), accumulate=True
             )
 
     def live_tables(self) -> Optional[PenaltyTables]:
@@ -304,7 +354,7 @@ class PenaltyStatePool:
         tables = self.live_tables()
         if tables is None:
             return
-        if _is_cuda and token_ids.is_cuda:
+        if _is_cuda and token_ids.is_cuda and (self.welm_frequency is None or not self.welm_frequency.weighted):
             from sglang.kernels.ops.sampling.penalty_counts import (
                 accumulate_penalty_counts,
             )
@@ -325,6 +375,8 @@ class PenaltyStatePool:
             counted &= accept_mask[rows]
         weights = counted.to(torch.int32)
         token_ids = token_ids.clamp(0, self.vocab_size - 1)
+        if self.welm_frequency is not None and self.welm_frequency.weighted:
+            self.welm_frequency.commit(indices, token_ids, counted, tables.lens[indices])
         if token_ids.shape[1] == 1:
             # Indices are distinct, so a plain add is exact.
             tables.counts[indices, token_ids.view(-1)] += weights.view(-1)
@@ -429,14 +481,18 @@ class PenaltyRows:
             # Every request of the step has exited.
             return None, None
         params = self._params(tables).gather(self.penalty_indices)
+        counts = tables.counts[self.penalty_indices]
+        frequency_counts = None
+        if self.pool.welm_frequency is not None and params.frequency is not None:
+            frequency_counts = self.pool.welm_frequency.for_logits(self.penalty_indices, counts)
         additive, scaling = _compute_logit_penalties(
-            tables.counts[self.penalty_indices],
+            counts,
             (
                 tables.lens[self.penalty_indices]
                 if params.min_new_tokens is not None
                 else None
             ),
-            *params,
+            *params, frequency_counts=frequency_counts,
         )
         if additive is not None:
             additive = self._to_batch(additive, 0.0)
@@ -468,7 +524,7 @@ class PenaltyRows:
             # Every request of the step has exited.
             return
         params = self._params(tables)
-        if _has_verify_kernel and logits.is_cuda:
+        if _has_verify_kernel and logits.is_cuda and (params.frequency is None or self.pool.welm_frequency is None):
             from sglang.kernels.ops.sampling.verify_penalties import (
                 apply_verify_penalties,
             )
@@ -530,6 +586,17 @@ class PenaltyRows:
             row_lens += counted
             node = torch.where(parent >= 0, parent, node)
 
+        frequency_counts = None
+        if self.pool.welm_frequency is not None and params.frequency is not None:
+            frequency_counts = self.pool.welm_frequency.for_verify(
+                self.penalty_indices,
+                row_counts,
+                row_lens,
+                parents,
+                tokens,
+                in_vocab,
+                width,
+            )
         additive, scaling = _compute_logit_penalties(
             row_counts,
             row_lens,
@@ -537,6 +604,7 @@ class PenaltyRows:
                 None if values is None else values.repeat_interleave(width, dim=0)
                 for values in params
             ),
+            frequency_counts=frequency_counts,
         )
         row_indices = (
             self.rows[:, None] * width + torch.arange(width, device=device)
@@ -567,6 +635,7 @@ def _compute_logit_penalties(
     repetition: Optional[torch.Tensor],
     min_new_tokens: Optional[torch.Tensor],
     stop_token_ids: Optional[torch.Tensor],
+    *, frequency_counts: Optional[torch.Tensor] = None,
 ) -> Tuple[Optional[torch.Tensor], Optional[torch.Tensor]]:
     """(additive, scaling) [m, vocab] penalties of m histories, each None if unused."""
     vocab_size = counts.shape[1]
@@ -577,7 +646,7 @@ def _compute_logit_penalties(
     if frequency is not None or presence is not None or min_new_tokens is not None:
         additive = torch.zeros(counts.shape, dtype=torch.float32, device=device)
         if frequency is not None:
-            additive.addcmul_(counts, frequency, value=-1)
+            additive.addcmul_(counts if frequency_counts is None else frequency_counts, frequency, value=-1)
         if presence is not None:
             mask = present.to(additive.dtype) if _is_npu else present
             # aclnnInplaceAddcmul rejects DT_BOOL tensors; promote on NPU only.

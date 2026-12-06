@@ -3243,6 +3243,15 @@ class KVCacheConfigurator:
                 or is_compressed_kv_model
                 or self.hybrid_gdn_config is not None
             ):
+                welm_allocator = None
+                if "WeLMV4MoeForCausalLM" in (
+                    getattr(self.model_config.hf_config, "architectures", None) or ()
+                ):
+                    from sglang.srt.hardware_backend.npu.allocator_npu import (
+                        WelmPagedTokenToKVPoolAllocator,
+                    )
+
+                    welm_allocator = WelmPagedTokenToKVPoolAllocator
                 if self.is_hybrid_swa:
                     # DSV4 on NPU: SWA allocator subclass that also drives the
                     # c4/c128 allocators, producing a DSV4OutCacheLoc per alloc.
@@ -3268,6 +3277,7 @@ class KVCacheConfigurator:
                         device=self.device,
                         kvcache=token_to_kv_pool,
                         need_sort=need_sort,
+                        **({"paged_allocator_cls": welm_allocator} if welm_allocator else {}),
                     )
                 else:
                     from sglang.srt.hardware_backend.npu.allocator_npu import (
@@ -3276,7 +3286,8 @@ class KVCacheConfigurator:
 
                     # Widened on both axes like the CUDA branch below: the
                     # allocator issues virtual locs over the whole sequence.
-                    token_to_kv_pool_allocator = NPUPagedTokenToKVPoolAllocator(
+                    allocator_cls = welm_allocator or NPUPagedTokenToKVPoolAllocator
+                    token_to_kv_pool_allocator = allocator_cls(
                         # DCP allocation is in the global virtual loc space.
                         # The target attention path localizes these locs when
                         # building rank-local metadata; draft/indexer paths

@@ -1003,7 +1003,7 @@ class WelmAttention(nn.Module):
             and md.full_out_cache_loc_int64.numel() == hidden.shape[0]
             and (
                 batch.forward_mode.is_decode()
-                or (tp == 4 and not group.enable_dp_attention)
+                or (tp == 4 and not group.attn_dp_enabled)
             )
         )
         fused = None
@@ -1395,7 +1395,7 @@ class WelmModel(nn.Module):
             ops = get_moe_ascend_ops_config()
             if ops.uses_fused_op:
                 raise ValueError("WeLM target EP does not support fused_op")
-            if parallel.enable_dp_attention and ops.prefill != "allgather":
+            if parallel.attn_dp_enabled and ops.prefill != "allgather":
                 raise ValueError(
                     "WeLM target EP with attention DP requires prefill=allgather"
                 )
@@ -1426,7 +1426,7 @@ class WelmModel(nn.Module):
                 table = VocabParallelEmbedding(
                     size,
                     dim,
-                    use_attn_tp_group=parallel.enable_dp_attention,
+                    use_attn_tp_group=parallel.attn_dp_enabled,
                     prefix=weight_prefix,
                 )
             if not host:
@@ -1603,7 +1603,7 @@ class WelmModel(nn.Module):
         tp, rank = parallel.attn_tp_size, parallel.attn_tp_rank
         extend = fb.forward_mode.is_extend_without_speculative()
         group_extend = (
-            get_is_extend_in_batch() if parallel.enable_dp_attention else extend
+            get_is_extend_in_batch() if parallel.attn_dp_enabled else extend
         )
         rows = hidden.shape[0]
         can_trim = (

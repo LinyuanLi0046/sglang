@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, List, Optional
 
 import torch
@@ -177,6 +177,23 @@ class ForwardMetadata:
     # None means the local prefix pages are full and need no token compaction.
     prefix_token_indices: Optional[torch.Tensor] = None
     flatten_prefix_block_tables: Optional[torch.Tensor] = None
+
+
+@dataclass
+class WelmFlashMetadata:
+    block_tables: torch.Tensor
+    block_tables_swa: torch.Tensor | None
+    full_out_cache_loc_int64: torch.Tensor
+    swa_out_cache_loc: torch.Tensor | None
+    welm_flash_seqused_q: torch.Tensor
+    welm_flash_seqused_kv: torch.Tensor
+    cu_q: torch.Tensor
+    scatter_full: torch.Tensor
+    scatter_swa: torch.Tensor | None
+    max_q: int = 1
+    real_tokens: int = 0
+    mirror_q: tuple | None = None
+    schedules: dict = field(default_factory=dict)
 
 
 class AscendAttnMaskBuilder:
@@ -363,15 +380,36 @@ def _cp_allgather_and_save_kv_npu(
 
 
 class AscendAttnBackend(AttentionBackend):
+    use_welm_flash = False
+
     def __init__(self, model_runner: ModelRunner, speculative_step_id: int = 0):
         super().__init__()
         self.forward_metadata = None
         self.device = model_runner.device
         self.is_draft_worker = model_runner.is_draft_worker
         self.speculative_step_id = speculative_step_id
-        self.speculative_step_offset_npu = torch.tensor(
-            speculative_step_id + 1, device="npu"
-        )
+        if "WeLMV4MoeForCausalLM" in (
+            getattr(model_runner.model_config.hf_config, "architectures", None) or ()
+        ):
+            if model_runner.kv_cache_dtype != torch.bfloat16:
+                raise ValueError(
+                    "WeLM native Flash requires a BF16 KV cache for both BF16 and ModelSlim MXFP8 weights"
+                )
+            from cann_ops_transformer import flash_attn, flash_attn_metadata
+            from sglang.kernels.welm_kernels_npu.decode_metadata import (
+                prepare_welm_decode_metadata,
+            )
+
+            self.use_welm_flash = True
+            # Native Flash reads the device lengths on every graph replay.
+            self.needs_cpu_seq_lens = False
+            self.welm_flash_attn = flash_attn
+            self.welm_flash_attn_metadata = flash_attn_metadata
+            self._prepare_welm_decode_metadata = prepare_welm_decode_metadata
+        else:
+            self.speculative_step_offset_npu = torch.tensor(
+                speculative_step_id + 1, device="npu"
+            )
         self.page_size = model_runner.page_size
         self.model_dtype = model_runner.model_config.dtype
         self.kv_cache_dtype = model_runner.kv_cache_dtype
@@ -382,6 +420,7 @@ class AscendAttnBackend(AttentionBackend):
         self.use_quant_flash_attn = (
             modelslim_cache_layout is not None
             and modelslim_cache_layout.layout == "gqa_mxfp8"
+            and not self.use_welm_flash
         )
         if self.use_quant_flash_attn:
             from sgl_kernel_npu.operators.attention import (
@@ -544,17 +583,22 @@ class AscendAttnBackend(AttentionBackend):
                     int(self.speculative_num_draft_tokens), is_draft_worker=True
                 )
             )
-        self.ascend_attn_mask_builder = AscendAttnMaskBuilder(
-            model_runner, self.device, self.use_fia, self.use_mla
-        )
-        self.mask, self.fia_mask, self.mtp_mask, self.mix_mask = (
-            self.ascend_attn_mask_builder.mask,
-            self.ascend_attn_mask_builder.fia_mask,
-            self.ascend_attn_mask_builder.mtp_mask,
-            self.ascend_attn_mask_builder.mixed_chunk_attn_mask,
-        )
-        if self.use_flash_mla:
-            self.flash_mla_mask = self.mtp_mask.to(torch.int8)
+        if self.use_welm_flash:
+            self.welm_flash_mask = torch.ones(
+                (2048, 2048), dtype=torch.int8, device=self.device
+            ).triu_(1)
+        else:
+            self.ascend_attn_mask_builder = AscendAttnMaskBuilder(
+                model_runner, self.device, self.use_fia, self.use_mla
+            )
+            self.mask, self.fia_mask, self.mtp_mask, self.mix_mask = (
+                self.ascend_attn_mask_builder.mask,
+                self.ascend_attn_mask_builder.fia_mask,
+                self.ascend_attn_mask_builder.mtp_mask,
+                self.ascend_attn_mask_builder.mixed_chunk_attn_mask,
+            )
+            if self.use_flash_mla:
+                self.flash_mla_mask = self.mtp_mask.to(torch.int8)
         self.is_hybrid_swa = model_runner.is_hybrid_swa
         if self.is_hybrid_swa:
             self.full_to_swa_index_mapping = (
@@ -566,7 +610,10 @@ class AscendAttnBackend(AttentionBackend):
             and self.token_to_kv_pool.swa_layer_nums > 0
         )
 
-        if not envs.SGLANG_NPU_ATTN_BACKEND_NEEDS_CPU_SEQ_LENS.get():
+        if (
+            not self.use_welm_flash
+            and not envs.SGLANG_NPU_ATTN_BACKEND_NEEDS_CPU_SEQ_LENS.get()
+        ):
             # FIA host IntArrays consume the CPU mirror; keep it on instead of
             # crashing later. Hybrid SWA is allowed through for dsv4 experiments.
             if self.use_fia and not (
@@ -675,6 +722,8 @@ class AscendAttnBackend(AttentionBackend):
         forward_batch: ForwardBatch,
         in_capture: bool = False,
     ):
+        if self.use_welm_flash:
+            return self._init_welm_graph_metadata(forward_batch, in_capture)
         bs = forward_batch.batch_size
         if in_capture:
             self._init_cuda_graph_metadata(
@@ -703,8 +752,17 @@ class AscendAttnBackend(AttentionBackend):
             max_seq_len_host=getattr(forward_batch, "max_seq_len_host", None),
         )
 
+    def init_forward_metadata_in_graph(self, forward_batch: ForwardBatch):
+        if self.use_welm_flash:
+            # Record a fresh Flash schedule producer inside each captured graph.
+            self.forward_metadata.schedules.clear()
+        else:
+            super().init_forward_metadata_in_graph(forward_batch)
+
     def init_forward_metadata(self, forward_batch: ForwardBatch):
         """Init the metadata for a forward pass."""
+        if self.use_welm_flash:
+            return self._init_welm_forward_metadata(forward_batch)
         self.forward_metadata = self._create_forward_metadata()
         dense_mla_dcp_partial = self.dense_mla_dcp_target and (
             forward_batch.forward_mode.is_decode()
@@ -1023,6 +1081,109 @@ class AscendAttnBackend(AttentionBackend):
         """Create the metadata object for one forward pass."""
         return ForwardMetadata()
 
+    def _new_welm_decode_metadata(self, bs: int, context: int) -> WelmFlashMetadata:
+        pages = (context + self.page_size - 1) // self.page_size
+        table = torch.empty((bs, pages), dtype=torch.int32, device=self.device)
+        slots = torch.empty(bs, dtype=torch.int64, device=self.device)
+        used = torch.empty(bs, dtype=torch.int32, device=self.device)
+        return WelmFlashMetadata(
+            table,
+            torch.empty_like(table) if self.is_hybrid_swa else None,
+            slots,
+            torch.empty_like(slots) if self.is_hybrid_swa else None,
+            used,
+            torch.empty_like(used),
+            torch.arange(bs + 1, dtype=torch.int32, device=self.device),
+            torch.empty_like(used),
+            torch.empty_like(used) if self.is_hybrid_swa else None,
+            real_tokens=bs,
+        )
+
+    def _update_welm_decode_metadata(self, fb: ForwardBatch, md: WelmFlashMetadata):
+        self._prepare_welm_decode_metadata(
+            req_to_token=self.req_to_token,
+            req_ids=fb.req_pool_indices,
+            seq_lens=fb.seq_lens,
+            write_locs=fb.out_cache_loc,
+            swa_map=self.full_to_swa_index_mapping if self.is_hybrid_swa else None,
+            metadata=md,
+            page_size=self.page_size,
+        )
+        self.forward_metadata = md
+
+    def _init_welm_graph_metadata(self, forward_batch: ForwardBatch, in_capture: bool):
+        if not forward_batch.forward_mode.is_decode_or_idle():
+            raise NotImplementedError(
+                "WeLM Flash graph metadata currently supports target decode"
+            )
+        bs = forward_batch.batch_size
+        if in_capture:
+            storage = self.welm_graph_storage
+            self.graph_metadata[bs] = WelmFlashMetadata(
+                storage.block_tables[:bs],
+                storage.block_tables_swa[:bs] if self.is_hybrid_swa else None,
+                storage.full_out_cache_loc_int64[:bs],
+                storage.swa_out_cache_loc[:bs] if self.is_hybrid_swa else None,
+                storage.welm_flash_seqused_q[:bs],
+                storage.welm_flash_seqused_kv[:bs],
+                storage.cu_q[: bs + 1],
+                storage.scatter_full[:bs],
+                storage.scatter_swa[:bs] if self.is_hybrid_swa else None,
+                real_tokens=bs,
+            )
+        self._update_welm_decode_metadata(forward_batch, self.graph_metadata[bs])
+
+    def _init_welm_forward_metadata(self, fb: ForwardBatch):
+        bs = fb.batch_size
+        context = fb.max_seq_len_host
+        if context is None:
+            context = (
+                int(fb.seq_lens_cpu.max())
+                if fb.seq_lens_cpu is not None and bs
+                else self.req_to_token.shape[1]
+            )
+        context = max(1, min(context, self.req_to_token.shape[1]))
+        if fb.forward_mode.is_decode_or_idle():
+            self._update_welm_decode_metadata(
+                fb, self._new_welm_decode_metadata(bs, context)
+            )
+            return
+        if fb.forward_mode not in (ForwardMode.EXTEND, ForwardMode.MIXED):
+            raise NotImplementedError(
+                "WeLM target Flash requires ordinary prefill or decode"
+            )
+        locs = self.req_to_token[fb.req_pool_indices.long(), : context : self.page_size]
+        columns = torch.arange(0, context, self.page_size, device=self.device)
+        locs = locs.masked_fill(columns[None, :] >= fb.seq_lens[:, None], 0)
+        full = torch.div(locs, self.page_size, rounding_mode="floor").int()
+        real_tokens = sum(fb.extend_seq_lens_cpu)
+        slots = fb.out_cache_loc[:real_tokens].long()
+        swa_pages = swa_slots = None
+        if self.is_hybrid_swa:
+            swa_pages = torch.div(
+                self.full_to_swa_index_mapping[locs.long()],
+                self.page_size,
+                rounding_mode="floor",
+            ).int()
+            swa_slots = self.full_to_swa_index_mapping[slots].long()
+        q_lens = fb.extend_seq_lens.int()
+        cu_q = torch.empty(bs + 1, dtype=torch.int32, device=self.device)
+        cu_q[:1].zero_()
+        torch.cumsum(q_lens, dim=0, dtype=torch.int32, out=cu_q[1:])
+        self.forward_metadata = WelmFlashMetadata(
+            full,
+            swa_pages,
+            slots,
+            swa_slots,
+            q_lens,
+            fb.seq_lens.int(),
+            cu_q,
+            slots.int(),
+            None if swa_slots is None else swa_slots.int(),
+            max_q=max(fb.extend_seq_lens_cpu, default=1),
+            real_tokens=real_tokens,
+        )
+
     def _prepare_quant_flash_attn_metadata(
         self,
         metadata: ForwardMetadata,
@@ -1092,6 +1253,11 @@ class AscendAttnBackend(AttentionBackend):
         metadata.fa_metadata.copy_(schedule)
 
     def init_cuda_graph_state(self, max_bs: int, max_num_tokens: int):
+        if self.use_welm_flash:
+            self.welm_graph_storage = self._new_welm_decode_metadata(
+                max_bs, self.req_to_token.shape[1]
+            )
+            return
         if self.use_fused_sparse_kv:
             self.sparse_kv_manager.budget.validate_batch_size(max_bs, "graph")
         total_context_len = self.max_kv_len + self.page_size - 1
@@ -2443,6 +2609,95 @@ class AscendAttnBackend(AttentionBackend):
             return gathered.split([self.kv_lora_rank, self.qk_rope_head_dim], dim=-1)
         return kv_cached, k_rope_cached
 
+    def _forward_welm_flash(
+        self,
+        q,
+        k,
+        v,
+        layer,
+        save_kv_cache=True,
+        sinks=None,
+        mirror_prefill=False,
+    ):
+        md = self.forward_metadata
+        key, value = self.kv_layers.read(layer.layer_id).kv()
+        key = key.view(-1, self.page_size, layer.tp_k_head_num, layer.qk_head_dim)
+        value = value.view(-1, self.page_size, layer.tp_v_head_num, layer.v_head_dim)
+        window_pool = self._is_swa_layer(layer)
+        if save_kv_cache:
+            slots = md.scatter_swa if window_pool else md.scatter_full
+            n = slots.numel()
+            if n:
+                torch_npu.npu_scatter_pa_kv_cache(
+                    k[:n]
+                    .reshape(n, layer.tp_k_head_num, layer.qk_head_dim)
+                    .contiguous(),
+                    v[:n]
+                    .reshape(n, layer.tp_v_head_num, layer.v_head_dim)
+                    .contiguous(),
+                    key,
+                    value,
+                    slots,
+                    cache_mode="Norm",
+                )
+        if mirror_prefill:
+            if md.mirror_q is None:
+                md.mirror_q = (
+                    torch.arange(
+                        md.welm_flash_seqused_q.numel() + 1,
+                        dtype=torch.int32,
+                        device=q.device,
+                    ),
+                    (md.welm_flash_seqused_kv > 0).int(),
+                )
+            cu_q, used_q = md.mirror_q
+            max_q, rows = 1, used_q.numel()
+        else:
+            cu_q, used_q = md.cu_q, md.welm_flash_seqused_q
+            max_q, rows = md.max_q, md.real_tokens
+        if not rows:
+            return q.new_zeros((q.shape[0], layer.tp_q_head_num * layer.v_head_dim))
+        window = layer.sliding_window_size
+        args = dict(
+            cu_seqlens_q=cu_q,
+            cu_seqlens_kv=None,
+            seqused_q=used_q,
+            seqused_kv=md.welm_flash_seqused_kv,
+            max_seqlen_q=max_q,
+            max_seqlen_kv=-1,
+            mask_mode=4 if window >= 0 else 3,
+            win_left=window,
+            win_right=0 if window >= 0 else -1,
+            layout_q="TND",
+            layout_kv="PA_BBND",
+            layout_out="TND",
+        )
+        geom = (
+            mirror_prefill,
+            layer.tp_q_head_num,
+            layer.tp_k_head_num,
+            layer.qk_head_dim,
+            window,
+        )
+        if geom not in md.schedules:
+            md.schedules[geom] = self.welm_flash_attn_metadata(*geom[1:4], **args)
+        output, _ = self.welm_flash_attn(
+            q[:rows].reshape(rows, layer.tp_q_head_num, layer.qk_head_dim).contiguous(),
+            key,
+            value,
+            block_table=md.block_tables_swa if window_pool else md.block_tables,
+            sinks=sinks,
+            attn_mask=self.welm_flash_mask,
+            metadata=md.schedules[geom],
+            softmax_scale=layer.scaling,
+            return_softmax_lse=False,
+            **args,
+        )
+        output = output.reshape(rows, -1)
+        if q.shape[0] > rows:
+            output = torch.nn.functional.pad(output, (0, 0, 0, q.shape[0] - rows))
+        return output
+
     def forward_extend(
         self,
         q,
@@ -2458,8 +2713,14 @@ class AscendAttnBackend(AttentionBackend):
         sinks: Optional[torch.Tensor] = None,
         slopes: Optional[torch.Tensor] = None,
         q_descale: Optional[torch.Tensor] = None,
+        *,
+        mirror_prefill: bool = False,
         **kwargs,
     ):
+        if self.use_welm_flash:
+            return self._forward_welm_flash(
+                q, k, v, layer, save_kv_cache, sinks, mirror_prefill
+            )
         if is_mla_preprocess_enabled() and self.use_mla:
             # DSA callers set save_kv_cache based on whether preprocessing was used.
             # Only override it for the existing non-sparse MLA path.
@@ -4369,8 +4630,14 @@ class AscendAttnBackend(AttentionBackend):
         topk_indices: Optional[torch.Tensor] = None,
         sinks: Optional[torch.Tensor] = None,
         slopes: Optional[torch.Tensor] = None,
+        *,
+        mirror_prefill: bool = False,
         **kwargs,
     ):
+        if self.use_welm_flash:
+            return self._forward_welm_flash(
+                q, k, v, layer, save_kv_cache, sinks, mirror_prefill
+            )
         return_softmax_lse = kwargs.pop("return_softmax_lse", False)
         if is_mla_preprocess_enabled() and self.use_mla:
             # DSA callers set save_kv_cache based on whether preprocessing was used.
@@ -4802,7 +5069,13 @@ class AscendAttnBackend(AttentionBackend):
         k_rope: Optional[torch.Tensor] = None,
         topk_indices: Optional[torch.Tensor] = None,
         sinks: Optional[torch.Tensor] = None,
+        *,
+        mirror_prefill: bool = False,
     ):
+        if self.use_welm_flash:
+            return self._forward_welm_flash(
+                q, k, v, layer, save_kv_cache, sinks, mirror_prefill
+            )
         # A mixed batch is a varlen extend batch (decode rows are 1-token
         # extends), so reuse the extend path
         return self.forward_extend(

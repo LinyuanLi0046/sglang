@@ -18,6 +18,7 @@ from sgl_kernel_npu.operators.attention import (
     paged_attention,
     paged_attention_mla,
 )
+from sgl_kernel_npu.operators.mem_cache import scatter_nd_update_
 
 from sglang.srt.configs.model_config import AttentionArch, is_deepseek_dsa
 from sglang.srt.dllm.config import DllmConfig
@@ -2618,6 +2619,7 @@ class AscendAttnBackend(AttentionBackend):
         save_kv_cache=True,
         sinks=None,
         mirror_prefill=False,
+        use_scatter_pa=True,
     ):
         md = self.forward_metadata
         key, value = self.kv_layers.read(layer.layer_id).kv()
@@ -2628,18 +2630,37 @@ class AscendAttnBackend(AttentionBackend):
             slots = md.scatter_swa if window_pool else md.scatter_full
             n = slots.numel()
             if n:
-                torch_npu.npu_scatter_pa_kv_cache(
+                key_rows = (
                     k[:n]
                     .reshape(n, layer.tp_k_head_num, layer.qk_head_dim)
-                    .contiguous(),
+                    .contiguous()
+                )
+                value_rows = (
                     v[:n]
                     .reshape(n, layer.tp_v_head_num, layer.v_head_dim)
-                    .contiguous(),
-                    key,
-                    value,
-                    slots,
-                    cache_mode="Norm",
+                    .contiguous()
                 )
+                if use_scatter_pa:
+                    torch_npu.npu_scatter_pa_kv_cache(
+                        key_rows,
+                        value_rows,
+                        key,
+                        value,
+                        slots,
+                        cache_mode="Norm",
+                    )
+                else:
+                    loc_indices = slots.contiguous().view(-1, 1)
+                    scatter_nd_update_(
+                        key.view(-1, layer.tp_k_head_num, layer.qk_head_dim),
+                        loc_indices,
+                        key_rows,
+                    )
+                    scatter_nd_update_(
+                        value.view(-1, layer.tp_v_head_num, layer.v_head_dim),
+                        loc_indices,
+                        value_rows,
+                    )
         if mirror_prefill:
             if md.mirror_q is None:
                 md.mirror_q = (
@@ -2719,7 +2740,14 @@ class AscendAttnBackend(AttentionBackend):
     ):
         if self.use_welm_flash:
             return self._forward_welm_flash(
-                q, k, v, layer, save_kv_cache, sinks, mirror_prefill
+                q,
+                k,
+                v,
+                layer,
+                save_kv_cache,
+                sinks,
+                mirror_prefill,
+                use_scatter_pa=forward_batch.forward_mode.is_target_verify(),
             )
         if is_mla_preprocess_enabled() and self.use_mla:
             # DSA callers set save_kv_cache based on whether preprocessing was used.
@@ -5074,7 +5102,14 @@ class AscendAttnBackend(AttentionBackend):
     ):
         if self.use_welm_flash:
             return self._forward_welm_flash(
-                q, k, v, layer, save_kv_cache, sinks, mirror_prefill
+                q,
+                k,
+                v,
+                layer,
+                save_kv_cache,
+                sinks,
+                mirror_prefill,
+                use_scatter_pa=False,
             )
         # A mixed batch is a varlen extend batch (decode rows are 1-token
         # extends), so reuse the extend path

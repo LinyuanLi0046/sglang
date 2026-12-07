@@ -1400,19 +1400,46 @@ class WelmModel(nn.Module):
                 "WeLM decode/mirror MoE transport must be low_latency or local_sort"
             )
 
-        self.embed_tokens = VocabParallelEmbedding(
+        offload = get_exec().offload
+        host = offload.ple_offload_embedding
+
+        def make_embedding(size, dim, table_name, weight_prefix=""):
+            with torch.device("meta") if host else nullcontext():
+                table = VocabParallelEmbedding(
+                    size,
+                    dim,
+                    use_attn_tp_group=parallel.enable_dp_attention,
+                    prefix=weight_prefix,
+                )
+            if not host:
+                return table
+            from pathlib import Path
+
+            from sglang.srt.hardware_backend.npu.welm_embedding import WelmHostEmbedding
+            from sglang.srt.models.qwen4_exp_ple_table import default_ple_table_dir
+
+            if table.weight.dtype != torch.bfloat16:
+                raise ValueError("WeLM host embedding lookup requires BF16 weights")
+            # PLE accepts an optional scale. Both WeLM embedding types are BF16.
+            table.register_buffer("weight_scale", None)
+            directory = None
+            if offload.ple_offload_backend == "file":
+                root = offload.ple_offload_dir or default_ple_table_dir(
+                    config._name_or_path
+                )
+                directory = str(Path(root) / table_name)
+            return WelmHostEmbedding(
+                table, backend=offload.ple_offload_backend, table_dir=directory
+            )
+
+        self.embed_tokens = make_embedding(
             config.vocab_size,
             config.hidden_size,
-            use_attn_tp_group=parallel.enable_dp_attention,
-            prefix=add_prefix("embed_tokens", prefix),
+            "welm-base",
+            add_prefix("embed_tokens", prefix),
         )
         self.oe_vocab_sizes = tuple(getattr(config, "oe_vocab_sizes", ()) or ())
         if self.oe_vocab_sizes:
-            from pathlib import Path
-
-            from sglang.srt.models.qwen4_exp import Qwen4ExpPinnedHostEmbedding
-            from sglang.srt.models.qwen4_exp_ple_table import default_ple_table_dir
-
             if (
                 tuple(config.oe_grams) != (2, 2, 3, 3)
                 or len(self.oe_vocab_sizes) != 4
@@ -1421,31 +1448,11 @@ class WelmModel(nn.Module):
                 raise ValueError(
                     "WeLM fused OE requires four width-512 (2,2,3,3) tables"
                 )
-            offload = get_exec().offload
-            host = offload.ple_offload_embedding
             self.oe_embed = nn.ModuleList()
             self.oe_shards = []
             self.oe_tables = []
             for i, size in enumerate(self.oe_vocab_sizes):
-                with torch.device("meta") if host else nullcontext():
-                    table = VocabParallelEmbedding(
-                        size,
-                        config.oe_dim,
-                        use_attn_tp_group=parallel.enable_dp_attention,
-                    )
-                if host:
-                    # The PLE owner accepts an optional per-table FP8 scale.
-                    # WeLM's BF16 checkpoint has only the embedding weight.
-                    table.register_buffer("weight_scale", None)
-                    directory = None
-                    if offload.ple_offload_backend == "file":
-                        root = offload.ple_offload_dir or default_ple_table_dir(
-                            config._name_or_path
-                        )
-                        directory = str(Path(root) / f"welm-oe-{i}")
-                    table = Qwen4ExpPinnedHostEmbedding(
-                        table, backend=offload.ple_offload_backend, table_dir=directory
-                    )
+                table = make_embedding(size, config.oe_dim, f"welm-oe-{i}")
                 if table.weight.dtype != torch.bfloat16:
                     raise ValueError("WeLM fused OE tables require BF16")
                 self.oe_embed.append(table)

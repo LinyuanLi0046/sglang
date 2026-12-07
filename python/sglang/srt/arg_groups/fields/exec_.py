@@ -1288,8 +1288,8 @@ class ExecOffload(msgspec.Struct):
     ple_offload_embedding: A[
         Optional[bool],
         Arg(
-            help="Offload Qwen4 PLE n-gram embedding weights to CPU pinned "
-            "memory. Enabled by default for BF16 Qwen4-Exp on CUDA; use "
+            help="Offload Qwen4 PLE n-gram weights or Ascend WeLMv4 base and "
+            "OE embedding weights to host memory. Enabled by default for BF16 Qwen4-Exp on CUDA; use "
             "--no-ple-offload-embedding to disable.",
             action=argparse.BooleanOptionalAction,
             resolvable=True,
@@ -1299,12 +1299,12 @@ class ExecOffload(msgspec.Struct):
     ple_offload_backend: A[
         str,
         Arg(
-            help="Host storage for the offloaded Qwen4 PLE n-gram table. "
+            help="Host storage for offloaded embedding tables. "
             "'pinned' (default) uses CPU pinned memory. 'file' maps a sparse "
             "file under --ple-offload-dir and lets the gather kernel read it "
             "directly; use it on unified-memory devices (e.g. GB10 / DGX Spark) "
             "where pinned host memory comes out of the same pool as the model "
-            "weights. Requires a device that reports "
+            "weights. The CUDA file backend requires a device that reports "
             "cudaDevAttrPageableMemoryAccess (GB10, or HMM).",
             choices=["pinned", "file"],
         ),

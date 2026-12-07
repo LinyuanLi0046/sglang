@@ -116,7 +116,7 @@ def prepare_welm_decode_metadata(
     metadata,
     page_size,
 ):
-    from sglang.kernels.welm_kernels_npu.ops import _welmv4_1d_grid
+    from sglang.kernels.welm_kernels_npu.launch_utils import _welmv4_1d_grid
 
     batch, pages = metadata.block_tables.shape
     if batch == 0:

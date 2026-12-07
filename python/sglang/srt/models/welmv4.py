@@ -75,13 +75,12 @@ if is_npu():
         WelmV4FusedRMSNorm,
         mmq_style_k_rms_norm,
         mmq_style_norm_after_attn,
-    )
-    from sglang.kernels.welm_kernels_npu.ops import (
-        build_welmv4_rope_segment_tile_starts,
-        inplace_sigmoid_mul_npu,
         welmv4_fused_rms_norm_false_false_npu,
+    )
+    from sglang.kernels.welm_kernels_npu.sigmod_mul import inplace_sigmoid_mul_npu
+    from sglang.kernels.welm_kernels_npu.welm_rope import (
+        build_welmv4_rope_segment_tile_starts,
         welmv4_inplace_rope_npu,
-        welmv4_oe_hash_prefill_4way_npu,
     )
 
 
@@ -1531,6 +1530,7 @@ class WelmModel(nn.Module):
         from sglang.kernels.welm_kernels_npu.oe_lookup import (
             welm_oe_hash_lookup_npu,
             welm_oe_lookup_npu,
+            welmv4_oe_hash_prefill_4way_npu,
         )
 
         info = fb.ngram_embedding_info

@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 from contextlib import nullcontext
 from functools import lru_cache
@@ -41,7 +42,7 @@ from sglang.srt.layers.logits_processor import (
     LogitsProcessor,
     extend_reads_input_logprobs,
 )
-from sglang.srt.layers.moe import get_moe_a2a_backend
+from sglang.srt.layers.moe import get_moe_a2a_backend, get_moe_ascend_ops_config
 from sglang.srt.layers.moe.ep_moe.layer import get_moe_impl_class
 from sglang.srt.layers.moe.fused_moe_triton import FusedMoE
 from sglang.srt.layers.moe.topk import StandardTopKOutput
@@ -1382,22 +1383,40 @@ class WelmModel(nn.Module):
         if getattr(config, "scale_seq_times", 0):
             raise ValueError("WeLM target requires scale_seq_times=0")
         self.ep = parallel.moe_ep_size > 1
-        if self.ep and (
-            parallel.moe_ep_size != parallel.tp_size
-            or not get_moe_a2a_backend().is_ascend_ops()
-        ):
-            raise ValueError(
-                "WeLM expert parallelism requires TP=EP and --moe-a2a-backend ascend_ops"
+        if self.ep:
+            if (
+                parallel.moe_ep_size != parallel.tp_size
+                or not get_moe_a2a_backend().is_ascend_ops()
+            ):
+                raise ValueError(
+                    "WeLM expert parallelism requires TP=EP "
+                    "and --moe-a2a-backend ascend_ops"
+                )
+            ops = get_moe_ascend_ops_config()
+            if ops.uses_fused_op:
+                raise ValueError("WeLM target EP does not support fused_op")
+            if parallel.enable_dp_attention and ops.prefill != "allgather":
+                raise ValueError(
+                    "WeLM target EP with attention DP requires prefill=allgather"
+                )
+
+            self.decode_mode = ops.decode
+            self.mirror_mode = ops.mirror or getattr(
+                config, "welm_mirror_moe_transport", "local_sort"
             )
-        self.decode_mode = getattr(config, "welm_decode_moe_transport", "low_latency")
-        self.mirror_mode = getattr(config, "welm_mirror_moe_transport", "local_sort")
-        if self.decode_mode not in (
-            "low_latency",
-            "local_sort",
-        ) or self.mirror_mode not in ("low_latency", "local_sort"):
-            raise ValueError(
-                "WeLM decode/mirror MoE transport must be low_latency or local_sort"
-            )
+            # Older checkpoints and launches may set decode on the HF config.
+            # An explicit backend choice wins, including the default low_latency.
+            if hasattr(config, "welm_decode_moe_transport"):
+                raw = (get_exec().moe.moe_ascend_ops_config or "").strip()
+                if "decode" not in json.loads(raw or "{}"):
+                    self.decode_mode = config.welm_decode_moe_transport
+            if (
+                self.decode_mode not in ops.WELM_TRANSPORTS
+                or self.mirror_mode not in ops.WELM_TRANSPORTS
+            ):
+                raise ValueError(
+                    "WeLM decode and mirror must be low_latency or local_sort"
+                )
 
         offload = get_exec().offload
         host = offload.ple_offload_embedding
@@ -1509,14 +1528,6 @@ class WelmModel(nn.Module):
             )
             for i in range(config.num_hidden_layers)
         )
-        if self.ep:
-            ops = self.layers[0].mlp.experts.dispatcher.moe_ascend_ops_config
-            if ops.uses_fused_op or (
-                parallel.enable_dp_attention and ops.prefill != "allgather"
-            ):
-                raise ValueError(
-                    "WeLM target EP uses AllGather (DP) or AllGather/AllToAllV (TP) for prefill"
-                )
         self.norm = WelmV4FusedRMSNorm(config.hidden_size, config.rms_norm_eps)
 
     def embed(self, ids, fb, input_embeds):

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from itertools import accumulate
 from typing import TYPE_CHECKING, Optional
 
 import torch
@@ -66,6 +67,7 @@ class NgramEmbeddingManager:
     enabled: bool
     table: Optional[torch.Tensor]
     n: int
+    use_welm_token_table_kernels: bool = False
     # Draft runners have no hasher even when their config has engram layers.
     engram_hasher: Optional[EngramHasher] = None
     engram_stager: Optional[EngramRowStager] = None
@@ -82,13 +84,20 @@ class NgramEmbeddingManager:
     ):
         token_table = None
         use_ngram_embedding = model_config.use_ngram_embedding
+        use_welm_token_table_kernels = False
         if use_ngram_embedding:
             from sglang.srt.layers.n_gram_embedding import NgramEmbedding
 
-            if _is_npu and "WeLMV4MoeForCausalLM" not in (getattr(model_config.hf_config, "architectures", None) or ()):
-                use_ngram_embedding = any(
-                    isinstance(module, NgramEmbedding) for module in model.modules()
-                )
+            if _is_npu:
+                architectures = getattr(model_config.hf_config, "architectures", None)
+                if "WeLMV4MoeForCausalLM" in (architectures or ()):
+                    from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
+
+                    use_welm_token_table_kernels = is_npu_arch35()
+                else:
+                    use_ngram_embedding = any(
+                        isinstance(module, NgramEmbedding) for module in model.modules()
+                    )
 
         if use_ngram_embedding:
             # Sized to mirror req_to_token (indexed by req_pool_idx).
@@ -135,6 +144,7 @@ class NgramEmbeddingManager:
             enabled=use_ngram_embedding,
             table=token_table,
             n=model_config.ngram_embedding_n,
+            use_welm_token_table_kernels=use_welm_token_table_kernels,
             engram_hasher=engram_hasher,
             engram_stager=engram_stager,
         )
@@ -147,6 +157,20 @@ class NgramEmbeddingManager:
         """Update the ngram embedding token table after sampling."""
         ngram_embedding_info = forward_batch.ngram_embedding_info
         if ngram_embedding_info is None:
+            return
+        if self.use_welm_token_table_kernels:
+            from sglang.kernels.welm_kernels_npu.token_table import (
+                welmv4_token_table_decode_update_npu,
+            )
+
+            welmv4_token_table_decode_update_npu(
+                ngram_embedding_info.token_table,
+                next_token_ids,
+                forward_batch.req_pool_indices,
+                forward_batch.seq_lens,
+                ngram_embedding_info.skip_token_table_update,
+                batch_size=forward_batch.batch_size,
+            )
             return
         update_ngram_token_table_after_sampling(
             ngram_embedding_info=ngram_embedding_info,
@@ -196,6 +220,9 @@ class NgramEmbeddingManager:
         if not self.enabled:
             return batch
         batch.ne_token_table = self.table
+        if self.use_welm_token_table_kernels:
+            # A previous extend batch can become the running decode batch.
+            batch.ne_skip_token_table_update = None
         if batch.forward_mode == ForwardMode.EXTEND:
             all_tokens = []
             column_starts = []
@@ -219,17 +246,43 @@ class NgramEmbeddingManager:
                 request_lengths.append(len(tokens))
             dtype = self.table.dtype
             device = self.table.device
-            _update_token_table(
-                ne_token_table=self.table,
-                tokens=torch.tensor(all_tokens, dtype=dtype, device=device),
-                row_indices=batch.req_pool_indices,
-                column_starts=torch.tensor(
-                    column_starts, dtype=torch.int32, device=device
-                ),
-                req_lens=torch.tensor(
-                    request_lengths, dtype=torch.int32, device=device
-                ),
+            stage_tensor = (
+                async_h2d if self.use_welm_token_table_kernels else torch.tensor
             )
+            tokens_tensor = stage_tensor(all_tokens, dtype=dtype, device=device)
+            if self.use_welm_token_table_kernels:
+                from sglang.kernels.welm_kernels_npu.token_table import (
+                    welmv4_token_table_ragged_update_npu,
+                )
+
+                # Pack the per-request metadata into one transfer on the scheduler stream.
+                token_offsets = list(accumulate(request_lengths, initial=0))[:-1]
+                offsets, starts, lengths = async_h2d(
+                    [token_offsets, column_starts, request_lengths],
+                    dtype=torch.int32,
+                    device=device,
+                ).unbind(0)
+                welmv4_token_table_ragged_update_npu(
+                    self.table,
+                    tokens_tensor,
+                    batch.req_pool_indices,
+                    offsets,
+                    starts,
+                    lengths,
+                    max_req_len=max(request_lengths, default=0),
+                )
+            else:
+                _update_token_table(
+                    ne_token_table=self.table,
+                    tokens=tokens_tensor,
+                    row_indices=batch.req_pool_indices,
+                    column_starts=torch.tensor(
+                        column_starts, dtype=torch.int32, device=device
+                    ),
+                    req_lens=torch.tensor(
+                        request_lengths, dtype=torch.int32, device=device
+                    ),
+                )
             # Mark the chunked (not-yet-finished) prefill request so sample()
             # skips writing its pseudo next-token into the ngram token table.
             # Use self.chunked_req identity (not req.is_chunked) to avoid
@@ -237,7 +290,7 @@ class NgramEmbeddingManager:
             if chunked_req is not None:
                 skip_token_table_update = [req is chunked_req for req in batch.reqs]
                 batch.ne_skip_token_table_update = (
-                    torch.tensor(
+                    stage_tensor(
                         skip_token_table_update, dtype=torch.bool, device=device
                     )
                     if any(skip_token_table_update)

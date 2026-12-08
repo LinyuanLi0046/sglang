@@ -3185,32 +3185,9 @@ def get_welmv4_layerwise_sliding_windows(
     normalized = []
     for config_layer_id in range(layer_offset, required_windows):
         raw_window = raw_windows[config_layer_id]
-        if raw_window is None:
-            normalized.append(-1)
-            continue
-        try:
-            raw_window = int(raw_window)
-        except (TypeError, ValueError) as exc:
-            raise ValueError(
-                "WeLMv4 sliding_window_size_layerwise entries must be integers "
-                f"or None, but index {config_layer_id} is {raw_window!r}."
-            ) from exc
-
         is_swa = raw_window > 0 and (
             full_window_limit is None or raw_window < full_window_limit
         )
-
-        # RadixAttention currently canonicalizes a zero left-history window to
-        # full attention (``sliding_window_size or -1``).  Reject checkpoint
-        # span 1 when it is a real SWA window instead of classifying its KV
-        # ownership as SWA while the attention operator interprets it as Full.
-        if is_swa and raw_window == 1:
-            raise ValueError(
-                "WeLMv4 sliding_window_size_layerwise cannot contain 1: "
-                "SGLang cannot represent a sliding window with zero history. "
-                f"Invalid entry at index {config_layer_id}."
-            )
-
         normalized.append(raw_window - 1 if is_swa else -1)
 
     return normalized

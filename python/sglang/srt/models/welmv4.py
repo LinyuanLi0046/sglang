@@ -76,7 +76,7 @@ if is_npu():
         WelmV4FusedRMSNorm,
         mmq_style_k_rms_norm,
         mmq_style_norm_after_attn,
-        welmv4_fused_rms_norm_false_false_npu,
+        welmv4_fused_rms_norm_residual_out_npu,
     )
     from sglang.kernels.welm_kernels_npu.sigmod_mul import inplace_sigmoid_mul_npu
     from sglang.kernels.welm_kernels_npu.welm_rope import (
@@ -1762,7 +1762,7 @@ class WelmModel(nn.Module):
                 and hidden.shape[1] == 2048
                 and residual.dtype == torch.float32
             ):
-                hidden, _ = welmv4_fused_rms_norm_false_false_npu(
+                hidden, _ = welmv4_fused_rms_norm_residual_out_npu(
                     hidden.contiguous(),
                     residual.contiguous(),
                     self.norm.weight,

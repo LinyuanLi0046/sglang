@@ -84,8 +84,7 @@ _F32_MAX = float.fromhex("0x1.fffffep+127")
 
 
 @kernel
-class FusedQkvProjNormRopeCacheTP1Kernel:
-    # Keep the trace-visible name for existing TP1 profiling scripts.
+class FusedQkvProjNormRopeCacheKernel:
     def __init__(
         self,
         fixed_m: int,
@@ -696,7 +695,7 @@ class _FusedQkv:
         blocks = self.m_tiles * (weight.shape[0] // BASE_N)
         if blocks > self.max_blocks:
             blocks = self.max_blocks
-        op = FusedQkvProjNormRopeCacheTP1Kernel(
+        op = FusedQkvProjNormRopeCacheKernel(
             self.fixed_m,
             self.has_mirror,
             self.q_heads,

@@ -36,7 +36,7 @@ def _welmv4_fused_rms_norm_compute_2d_npu(hidden, gamma, cols: int, eps: tl.cons
 
 
 @triton.jit(do_not_specialize=["rows"])
-def _welmv4_fused_rms_norm_true_true_kernel_npu(
+def _welmv4_fused_rms_norm_clone_fp32_out_kernel_npu(
     hidden_states_ptr: tl.tensor,
     residual_ptr: tl.tensor,
     gamma_ptr: tl.tensor,
@@ -67,7 +67,7 @@ def _welmv4_fused_rms_norm_true_true_kernel_npu(
 
 
 @triton.jit(do_not_specialize=["rows"])
-def _welmv4_fused_rms_norm_true_true_multirow_kernel_npu(
+def _welmv4_fused_rms_norm_clone_fp32_out_multirow_kernel_npu(
     hidden_states_ptr: tl.tensor,
     residual_ptr: tl.tensor,
     gamma_ptr: tl.tensor,
@@ -107,7 +107,7 @@ def _welmv4_fused_rms_norm_true_true_multirow_kernel_npu(
 
 
 @triton.jit(do_not_specialize=["rows"])
-def _welmv4_fused_rms_norm_false_false_kernel_npu(
+def _welmv4_fused_rms_norm_residual_out_kernel_npu(
     hidden_states_ptr: tl.tensor,
     residual_ptr: tl.tensor,
     gamma_ptr: tl.tensor,
@@ -137,7 +137,7 @@ def _welmv4_fused_rms_norm_false_false_kernel_npu(
 
 
 @triton.jit(do_not_specialize=["rows"])
-def _welmv4_fused_rms_norm_false_false_multirow_kernel_npu(
+def _welmv4_fused_rms_norm_residual_out_multirow_kernel_npu(
     hidden_states_ptr: tl.tensor,
     residual_ptr: tl.tensor,
     gamma_ptr: tl.tensor,
@@ -173,7 +173,7 @@ def _welmv4_fused_rms_norm_false_false_multirow_kernel_npu(
         tl.store(out_ptr + offsets, out.to(output_dtype), mask=mask)
 
 
-def welmv4_fused_rms_norm_true_true_npu(
+def welmv4_fused_rms_norm_clone_fp32_out_npu(
     hidden_states: torch.Tensor,
     residual: Optional[torch.Tensor],
     weight: torch.Tensor,
@@ -188,7 +188,7 @@ def welmv4_fused_rms_norm_true_true_npu(
 
     if rows < _WELMV4_RMS_NORM_TWO_ROW_MIN:
         num_programs = min(rows, num_vector_cores)
-        _welmv4_fused_rms_norm_true_true_kernel_npu[(num_programs,)](
+        _welmv4_fused_rms_norm_clone_fp32_out_kernel_npu[(num_programs,)](
             hidden_states,
             residual,
             weight,
@@ -206,7 +206,7 @@ def welmv4_fused_rms_norm_true_true_npu(
             else _WELMV4_RMS_NORM_FOUR_ROWS
         )
         num_programs = min(triton.cdiv(rows, block_rows), num_vector_cores)
-        _welmv4_fused_rms_norm_true_true_multirow_kernel_npu[(num_programs,)](
+        _welmv4_fused_rms_norm_clone_fp32_out_multirow_kernel_npu[(num_programs,)](
             hidden_states,
             residual,
             weight,
@@ -222,7 +222,7 @@ def welmv4_fused_rms_norm_true_true_npu(
     return output, output, fp32_out
 
 
-def welmv4_fused_rms_norm_false_false_npu(
+def welmv4_fused_rms_norm_residual_out_npu(
     hidden_states: torch.Tensor,
     residual: torch.Tensor,
     weight: torch.Tensor,
@@ -241,7 +241,7 @@ def welmv4_fused_rms_norm_false_false_npu(
 
     if rows < _WELMV4_RMS_NORM_TWO_ROW_MIN:
         num_programs = min(rows, num_vector_cores)
-        _welmv4_fused_rms_norm_false_false_kernel_npu[(num_programs,)](
+        _welmv4_fused_rms_norm_residual_out_kernel_npu[(num_programs,)](
             hidden_states,
             residual,
             weight,
@@ -259,7 +259,7 @@ def welmv4_fused_rms_norm_false_false_npu(
             else _WELMV4_RMS_NORM_FOUR_ROWS
         )
         num_programs = min(triton.cdiv(rows, block_rows), num_vector_cores)
-        _welmv4_fused_rms_norm_false_false_multirow_kernel_npu[(num_programs,)](
+        _welmv4_fused_rms_norm_residual_out_multirow_kernel_npu[(num_programs,)](
             hidden_states,
             residual,
             weight,
@@ -599,7 +599,7 @@ class WelmV4FusedRMSNorm(nn.Module):
         if can_use_specialized_kernel:
             num_vector_cores = self.num_sms // 8
             if residual_after_layernorm and clone_fp32_out:
-                return welmv4_fused_rms_norm_true_true_npu(
+                return welmv4_fused_rms_norm_clone_fp32_out_npu(
                     x,
                     residual,
                     self.weight,
@@ -612,7 +612,7 @@ class WelmV4FusedRMSNorm(nn.Module):
                 and not residual_after_layernorm
                 and not clone_fp32_out
             ):
-                return welmv4_fused_rms_norm_false_false_npu(
+                return welmv4_fused_rms_norm_residual_out_npu(
                     x,
                     residual,
                     self.weight,

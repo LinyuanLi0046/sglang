@@ -1,3 +1,4 @@
+import inspect
 from typing import Optional, Sequence
 
 import torch
@@ -5,6 +6,21 @@ import triton
 import triton.language as tl
 
 from sglang.srt.utils import is_npu
+
+
+# Compatibility for the existing WeLM tail-RoPE kernels below. Some Triton
+# Ascend builds expose the padding hint on tl.load; others use the standard
+# signature. Select once at import, preserving the old hint where supported.
+# This changes only the load API, not RoPE math, masks, tiling or launches.
+if "care_padding" in inspect.signature(tl.load).parameters:
+
+    @triton.jit
+    def _welmv4_rope_load(pointer, mask=None, other=None):
+        return tl.load(pointer, mask=mask, other=other, care_padding=False)
+
+else:
+    _welmv4_rope_load = tl.load
+
 
 
 _WELMV4_ROPE_PREFILL_TOKEN_BLOCK = 64
@@ -459,13 +475,12 @@ def _rope_npu(
     mask = num_head_offset[:, None] < num_heads
     base = data_ptr + num_head_offset[:, None] * head_dim
     # 分两半加载: 前半 x1 与后半 x2,每半沿 rope 维度连续
-    x1 = tl.load(
-        base + half_rope_offset[None, :], mask=mask, care_padding=False
+    x1 = _welmv4_rope_load(
+        base + half_rope_offset[None, :], mask=mask
     )
-    x2 = tl.load(
+    x2 = _welmv4_rope_load(
         base + (half_rope_dim + half_rope_offset)[None, :],
         mask=mask,
-        care_padding=False,
     )
     # GPT-NeoX rotate-half
     x_out1 = x1 * cos - x2 * sin
@@ -499,7 +514,7 @@ def _welmv4_inplace_rope_kernel_npu(
     """WeLMv4 尾部 RoPE 主 kernel (就地修改 Q/K)。
 
     与原始 kernel 的差异:
-      - 所有 tl.load 添加 care_padding=False
+      - 仅在当前 Triton 接口支持时传入 care_padding=False
       - 调用的 _rope_npu 已重写 (消除 trans/split/join, 分半 load/store)
     Grid (1D, 跨步循环)、计算逻辑、条件分支均保持不变。
     """
@@ -510,12 +525,11 @@ def _welmv4_inplace_rope_kernel_npu(
         tl.program_id(0), N, tl.num_programs(0), num_stages=num_stages
     ):
         position_id = tl.load(position_ptr + token_id).to(tl.int32)
-        # [NPU 迁移] 添加 care_padding=False
-        cos_sin_cache = tl.load(
-            cos_sin_cache_ptr + position_id * rope_dim + cos_off, care_padding=False
+        cos_sin_cache = _welmv4_rope_load(
+            cos_sin_cache_ptr + position_id * rope_dim + cos_off
         )
-        sin_sin_cache = tl.load(
-            cos_sin_cache_ptr + position_id * rope_dim + sin_off, care_padding=False
+        sin_sin_cache = _welmv4_rope_load(
+            cos_sin_cache_ptr + position_id * rope_dim + sin_off
         )
         q_data_ptr = q_ptr + token_id * q_token_stride + head_dim - rope_dim
         k_data_ptr = k_ptr + token_id * k_token_stride + head_dim - rope_dim
@@ -527,14 +541,11 @@ def _welmv4_inplace_rope_kernel_npu(
             if token_id < BS:
                 position_id = tl.load(last_index_ptr + token_id).to(tl.int32)
                 position_id = tl.load(position_ptr + position_id).to(tl.int32)
-                # [NPU 迁移] 添加 care_padding=False
-                cos_sin_cache = tl.load(
+                cos_sin_cache = _welmv4_rope_load(
                     cos_sin_cache_ptr + position_id * rope_dim + cos_off,
-                    care_padding=False,
                 )
-                sin_sin_cache = tl.load(
+                sin_sin_cache = _welmv4_rope_load(
                     cos_sin_cache_ptr + position_id * rope_dim + sin_off,
-                    care_padding=False,
                 )
                 _rope_npu(
                     q_data_ptr, cos_sin_cache, sin_sin_cache,
@@ -564,23 +575,20 @@ def _welmv4_apply_token_block_rope_npu(
     base = data_ptr + token_offsets[:, None] * token_stride
     mask = token_mask[:, None]
     if masked:
-        x1 = tl.load(
+        x1 = _welmv4_rope_load(
             base + rope_offsets[None, :],
             mask=mask,
             other=0.0,
-            care_padding=False,
         )
-        x2 = tl.load(
+        x2 = _welmv4_rope_load(
             base + half_rope_dim + rope_offsets[None, :],
             mask=mask,
             other=0.0,
-            care_padding=False,
         )
     else:
-        x1 = tl.load(base + rope_offsets[None, :], care_padding=False)
-        x2 = tl.load(
+        x1 = _welmv4_rope_load(base + rope_offsets[None, :])
+        x2 = _welmv4_rope_load(
             base + half_rope_dim + rope_offsets[None, :],
-            care_padding=False,
         )
     out1 = x1 * cos - x2 * sin
     out2 = x1 * sin + x2 * cos
@@ -613,10 +621,9 @@ def _welmv4_apply_token_head_block_rope_npu(
         + token_offsets[:, None, None] * token_stride
         + head_offsets[None, :, None] * head_dim
     )
-    x1 = tl.load(base + rope_offsets[None, None, :], care_padding=False)
-    x2 = tl.load(
+    x1 = _welmv4_rope_load(base + rope_offsets[None, None, :])
+    x2 = _welmv4_rope_load(
         base + half_rope_dim + rope_offsets[None, None, :],
-        care_padding=False,
     )
     cos = cos[:, None, :]
     sin = sin[:, None, :]
@@ -648,17 +655,15 @@ def _welmv4_apply_masked_token_head_block_rope_npu(
         + head_offsets[None, :, None] * head_dim
     )
     mask = token_mask[:, None, None]
-    x1 = tl.load(
+    x1 = _welmv4_rope_load(
         base + rope_offsets[None, None, :],
         mask=mask,
         other=0.0,
-        care_padding=False,
     )
-    x2 = tl.load(
+    x2 = _welmv4_rope_load(
         base + half_rope_dim + rope_offsets[None, None, :],
         mask=mask,
         other=0.0,
-        care_padding=False,
     )
     cos = cos[:, None, :]
     sin = sin[:, None, :]
@@ -709,37 +714,33 @@ def _welmv4_inplace_rope_prefill_kernel_npu(
                 mask=token_mask,
                 other=0,
             ).to(tl.int32)
-            cos = tl.load(
+            cos = _welmv4_rope_load(
                 cos_sin_cache_ptr
                 + position_ids[:, None] * rope_dim
                 + cos_offsets[None, :],
                 mask=token_mask[:, None],
                 other=0.0,
-                care_padding=False,
             )
-            sin = tl.load(
+            sin = _welmv4_rope_load(
                 cos_sin_cache_ptr
                 + position_ids[:, None] * rope_dim
                 + sin_offsets[None, :],
                 mask=token_mask[:, None],
                 other=0.0,
-                care_padding=False,
             )
         else:
             position_ids = tl.load(
                 position_ptr + token_base + token_offsets
             ).to(tl.int32)
-            cos = tl.load(
+            cos = _welmv4_rope_load(
                 cos_sin_cache_ptr
                 + position_ids[:, None] * rope_dim
                 + cos_offsets[None, :],
-                care_padding=False,
             )
-            sin = tl.load(
+            sin = _welmv4_rope_load(
                 cos_sin_cache_ptr
                 + position_ids[:, None] * rope_dim
                 + sin_offsets[None, :],
-                care_padding=False,
             )
             # Runtime position rows are genuinely discrete on the generic
             # path.  Avoid the backend's scalarized per-row GM copies.
@@ -863,34 +864,30 @@ def _welmv4_inplace_rope_contiguous_prefill_kernel_npu(
         position_base = tl.load(position_ptr + token_base).to(tl.int32)
         position_ids = position_base + token_offsets
         if masked:
-            cos = tl.load(
+            cos = _welmv4_rope_load(
                 cos_sin_cache_ptr
                 + position_ids[:, None] * rope_dim
                 + cos_offsets[None, :],
                 mask=token_mask[:, None],
                 other=0.0,
-                care_padding=False,
             )
-            sin = tl.load(
+            sin = _welmv4_rope_load(
                 cos_sin_cache_ptr
                 + position_ids[:, None] * rope_dim
                 + sin_offsets[None, :],
                 mask=token_mask[:, None],
                 other=0.0,
-                care_padding=False,
             )
         else:
-            cos = tl.load(
+            cos = _welmv4_rope_load(
                 cos_sin_cache_ptr
                 + position_ids[:, None] * rope_dim
                 + cos_offsets[None, :],
-                care_padding=False,
             )
-            sin = tl.load(
+            sin = _welmv4_rope_load(
                 cos_sin_cache_ptr
                 + position_ids[:, None] * rope_dim
                 + sin_offsets[None, :],
-                care_padding=False,
             )
 
         k_data = k_ptr + token_base * k_token_stride + head_dim - rope_dim
@@ -1016,21 +1013,19 @@ def _welmv4_inplace_rope_segmented_prefill_kernel_npu(
         # requests have unrelated runtime prefix lengths.
         position_base = tl.load(position_ptr + token_base).to(tl.int32)
         position_ids = position_base + token_offsets
-        cos = tl.load(
+        cos = _welmv4_rope_load(
             cos_sin_cache_ptr
             + position_ids[:, None] * rope_dim
             + cos_offsets[None, :],
             mask=token_mask[:, None],
             other=0.0,
-            care_padding=False,
         )
-        sin = tl.load(
+        sin = _welmv4_rope_load(
             cos_sin_cache_ptr
             + position_ids[:, None] * rope_dim
             + sin_offsets[None, :],
             mask=token_mask[:, None],
             other=0.0,
-            care_padding=False,
         )
 
         k_data = k_ptr + token_base * k_token_stride + head_dim - rope_dim
@@ -1114,13 +1109,11 @@ def _welmv4_inplace_rope_contiguous_mirror_kernel_npu(
     if program_id == 0:
         q_source_token = tl.load(last_index_ptr).to(tl.int32)
         q_position = tl.load(position_ptr + q_source_token).to(tl.int32)
-        q_cos = tl.load(
+        q_cos = _welmv4_rope_load(
             cos_sin_cache_ptr + q_position * rope_dim + cos_offsets,
-            care_padding=False,
         )
-        q_sin = tl.load(
+        q_sin = _welmv4_rope_load(
             cos_sin_cache_ptr + q_position * rope_dim + sin_offsets,
-            care_padding=False,
         )
         q_data = q_ptr + head_dim - rope_dim
         if num_q_heads == 6:
@@ -1158,17 +1151,15 @@ def _welmv4_inplace_rope_contiguous_mirror_kernel_npu(
         block_end_token = token_base + token_block
 
         if block_end_token.to(tl.float32) <= N.to(tl.float32):
-            cos = tl.load(
+            cos = _welmv4_rope_load(
                 cos_sin_cache_ptr
                 + position_ids[:, None] * rope_dim
                 + cos_offsets[None, :],
-                care_padding=False,
             )
-            sin = tl.load(
+            sin = _welmv4_rope_load(
                 cos_sin_cache_ptr
                 + position_ids[:, None] * rope_dim
                 + sin_offsets[None, :],
-                care_padding=False,
             )
             if num_k_heads == 1:
                 _welmv4_apply_token_block_rope_npu(
@@ -1190,21 +1181,19 @@ def _welmv4_inplace_rope_contiguous_mirror_kernel_npu(
                     )
         else:
             token_mask = token_ids.to(tl.float32) < N.to(tl.float32)
-            cos = tl.load(
+            cos = _welmv4_rope_load(
                 cos_sin_cache_ptr
                 + position_ids[:, None] * rope_dim
                 + cos_offsets[None, :],
                 mask=token_mask[:, None],
                 other=0.0,
-                care_padding=False,
             )
-            sin = tl.load(
+            sin = _welmv4_rope_load(
                 cos_sin_cache_ptr
                 + position_ids[:, None] * rope_dim
                 + sin_offsets[None, :],
                 mask=token_mask[:, None],
                 other=0.0,
-                care_padding=False,
             )
             if num_k_heads == 1:
                 _welmv4_apply_token_block_rope_npu(
@@ -1262,13 +1251,11 @@ def _welmv4_inplace_rope_segmented_mirror_kernel_npu(
     for request_id in tl.range(request_start, request_end, num_stages=1):
         q_source_token = tl.load(last_index_ptr + request_id).to(tl.int32)
         q_position = tl.load(position_ptr + q_source_token).to(tl.int32)
-        q_cos = tl.load(
+        q_cos = _welmv4_rope_load(
             cos_sin_cache_ptr + q_position * rope_dim + cos_offsets,
-            care_padding=False,
         )
-        q_sin = tl.load(
+        q_sin = _welmv4_rope_load(
             cos_sin_cache_ptr + q_position * rope_dim + sin_offsets,
-            care_padding=False,
         )
         q_data = q_ptr + request_id * q_token_stride + head_dim - rope_dim
         if num_q_heads == 6:
@@ -1308,17 +1295,15 @@ def _welmv4_inplace_rope_segmented_mirror_kernel_npu(
         k_data = k_ptr + token_base * k_token_stride + head_dim - rope_dim
 
         if token_count.to(tl.float32) >= token_block:
-            cos = tl.load(
+            cos = _welmv4_rope_load(
                 cos_sin_cache_ptr
                 + position_ids[:, None] * rope_dim
                 + cos_offsets[None, :],
-                care_padding=False,
             )
-            sin = tl.load(
+            sin = _welmv4_rope_load(
                 cos_sin_cache_ptr
                 + position_ids[:, None] * rope_dim
                 + sin_offsets[None, :],
-                care_padding=False,
             )
             if num_k_heads == 1:
                 _welmv4_apply_token_block_rope_npu(
@@ -1342,21 +1327,19 @@ def _welmv4_inplace_rope_segmented_mirror_kernel_npu(
             token_mask = token_offsets.to(tl.float32) < token_count.to(
                 tl.float32
             )
-            cos = tl.load(
+            cos = _welmv4_rope_load(
                 cos_sin_cache_ptr
                 + position_ids[:, None] * rope_dim
                 + cos_offsets[None, :],
                 mask=token_mask[:, None],
                 other=0.0,
-                care_padding=False,
             )
-            sin = tl.load(
+            sin = _welmv4_rope_load(
                 cos_sin_cache_ptr
                 + position_ids[:, None] * rope_dim
                 + sin_offsets[None, :],
                 mask=token_mask[:, None],
                 other=0.0,
-                care_padding=False,
             )
             if num_k_heads == 1:
                 _welmv4_apply_token_block_rope_npu(
@@ -1440,34 +1423,30 @@ def _welmv4_inplace_rope_head_parallel_prefill_kernel_npu(
             position_ids = position_base + token_offsets
 
         if masked:
-            cos = tl.load(
+            cos = _welmv4_rope_load(
                 cos_sin_cache_ptr
                 + position_ids[:, None] * rope_dim
                 + cos_offsets[None, :],
                 mask=token_mask[:, None],
                 other=0.0,
-                care_padding=False,
             )
-            sin = tl.load(
+            sin = _welmv4_rope_load(
                 cos_sin_cache_ptr
                 + position_ids[:, None] * rope_dim
                 + sin_offsets[None, :],
                 mask=token_mask[:, None],
                 other=0.0,
-                care_padding=False,
             )
         else:
-            cos = tl.load(
+            cos = _welmv4_rope_load(
                 cos_sin_cache_ptr
                 + position_ids[:, None] * rope_dim
                 + cos_offsets[None, :],
-                care_padding=False,
             )
-            sin = tl.load(
+            sin = _welmv4_rope_load(
                 cos_sin_cache_ptr
                 + position_ids[:, None] * rope_dim
                 + sin_offsets[None, :],
-                care_padding=False,
             )
         if position_mode == 0:
             tl.extra.cann.extension.compile_hint(cos, "mayDiscretememaccess")
@@ -1597,13 +1576,11 @@ def _welmv4_inplace_rope_head_parallel_mirror_kernel_npu(
             q_head_group = task_id_i32 - request_id * num_q_head_groups
             q_source_token = tl.load(last_index_ptr + request_id).to(tl.int32)
             q_position = tl.load(position_ptr + q_source_token).to(tl.int32)
-            q_cos = tl.load(
+            q_cos = _welmv4_rope_load(
                 cos_sin_cache_ptr + q_position * rope_dim + cos_offsets,
-                care_padding=False,
             )
-            q_sin = tl.load(
+            q_sin = _welmv4_rope_load(
                 cos_sin_cache_ptr + q_position * rope_dim + sin_offsets,
-                care_padding=False,
             )
             q_data = (
                 q_ptr
@@ -1638,34 +1615,30 @@ def _welmv4_inplace_rope_head_parallel_mirror_kernel_npu(
             position_base = tl.load(position_ptr + token_base).to(tl.int32)
             position_ids = position_base + token_offsets
             if masked:
-                cos = tl.load(
+                cos = _welmv4_rope_load(
                     cos_sin_cache_ptr
                     + position_ids[:, None] * rope_dim
                     + cos_offsets[None, :],
                     mask=token_mask[:, None],
                     other=0.0,
-                    care_padding=False,
                 )
-                sin = tl.load(
+                sin = _welmv4_rope_load(
                     cos_sin_cache_ptr
                     + position_ids[:, None] * rope_dim
                     + sin_offsets[None, :],
                     mask=token_mask[:, None],
                     other=0.0,
-                    care_padding=False,
                 )
             else:
-                cos = tl.load(
+                cos = _welmv4_rope_load(
                     cos_sin_cache_ptr
                     + position_ids[:, None] * rope_dim
                     + cos_offsets[None, :],
-                    care_padding=False,
                 )
-                sin = tl.load(
+                sin = _welmv4_rope_load(
                     cos_sin_cache_ptr
                     + position_ids[:, None] * rope_dim
                     + sin_offsets[None, :],
-                    care_padding=False,
                 )
             k_data = (
                 k_ptr

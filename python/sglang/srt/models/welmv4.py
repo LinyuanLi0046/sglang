@@ -1847,6 +1847,9 @@ class WeLMV4MoeForCausalLM(nn.Module):
         )
         params = dict(self.named_parameters())
         for name, weight in weights:
+            # The checkpoint stores the fused OE projection under its original name.
+            if name == "model.oe_up_proj.weight":
+                name = "model.oe_gate_up_proj.weight"
             if (
                 name.startswith("model.layers.")
                 and int(name.split(".")[2]) >= self.config.num_hidden_layers

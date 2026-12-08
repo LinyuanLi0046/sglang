@@ -1171,7 +1171,7 @@ class WelmMoE(nn.Module):
                 )
             combined = self.experts.run_moe_core(dispatched)
             if mode == "local_sort":
-                routed = get_parallel().moe_ep_group.all_reduce(combined.hidden_states)
+                routed = get_parallel().tp_group.all_reduce(combined.hidden_states)
             else:
                 routed = dispatcher.combine(combined)
         else:

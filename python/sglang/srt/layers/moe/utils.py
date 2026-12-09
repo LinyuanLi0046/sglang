@@ -134,8 +134,9 @@ class AscendOpsConfig:
     - ``decode``: ``low_latency`` (EP MC2 dispatch_v2 -> gmm -> activation ->
       gmm -> combine_v2).
     - Models supporting MegaMoE can select ``fused_op`` in either phase.
-    - WeLM also accepts ``local_sort`` for decode. Its ``mirror`` field selects
-      ``local_sort`` (default) or ``low_latency`` for the prefill Mirror suffix.
+    - WeLM additionally accepts ``local_sort`` and ``allgather`` for decode. Its
+      ``mirror`` field selects ``local_sort`` or ``allgather`` for the prefill
+      Mirror suffix, subject to the model's attention-parallelism constraints.
     - ``ll_dispatch_alg`` / ``ll_combine_alg``: the ``comm_alg`` handed to the
       MC2 dispatch/combine ops of the ``low_latency`` path. The defaults are the
       ones recommended by the operator owners (full-mesh dispatch, default
@@ -143,8 +144,8 @@ class AscendOpsConfig:
     """
 
     PREFILL_CHOICES = ("allgather", "alltoallv", "fused_op")
-    DECODE_CHOICES = ("low_latency", "fused_op", "local_sort")
-    WELM_TRANSPORTS = ("local_sort", "low_latency")
+    DECODE_CHOICES = ("low_latency", "fused_op", "local_sort", "allgather")
+    WELM_TRANSPORTS = ("local_sort", "low_latency", "allgather")
 
     prefill: str = "alltoallv"
     decode: str = "low_latency"
@@ -163,10 +164,13 @@ class AscendOpsConfig:
                 f"invalid moe-ascend-ops-config decode mode {self.decode!r}; "
                 f"expected one of {self.DECODE_CHOICES}"
             )
-        if self.mirror is not None and self.mirror not in self.WELM_TRANSPORTS:
+        if self.mirror is not None and self.mirror not in (
+            "local_sort",
+            "allgather",
+        ):
             raise ValueError(
                 f"invalid moe-ascend-ops-config mirror mode {self.mirror!r}, "
-                f"expected one of {self.WELM_TRANSPORTS}"
+                "expected one of ('local_sort', 'allgather')"
             )
 
     @property

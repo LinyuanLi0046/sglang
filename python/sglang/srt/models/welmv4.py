@@ -15,7 +15,6 @@
 
 from __future__ import annotations
 
-import json
 import os
 from contextlib import nullcontext
 from functools import lru_cache
@@ -1160,7 +1159,7 @@ class WelmMoE(nn.Module):
         if mode == "standard" and not hidden.shape[0]:
             return hidden
         topk = self.route(hidden)
-        if self.ep and mode in ("local_sort", "low_latency"):
+        if self.ep and mode in ("local_sort", "low_latency", "allgather"):
             from sglang.srt.runtime_context import get_forward
 
             # Decode steps and the prefill Mirror suffix name their transport
@@ -1169,9 +1168,6 @@ class WelmMoE(nn.Module):
                 routed = self.experts(hidden, topk)
         else:
             routed = self.experts(hidden, topk)
-        if local_slice is not None and self.ep:
-            # The replicated shared expert only serves rows owned by this rank.
-            hidden, routed = hidden[local_slice], routed[local_slice]
         if final_residual is not None:
             routed = routed.float() + final_residual.float()
         if self.shared_expert is not None and hidden.shape[0]:
@@ -1394,26 +1390,36 @@ class WelmModel(nn.Module):
                 )
 
             self.decode_mode = ops.decode
-            self.mirror_mode = ops.mirror or getattr(
-                config, "welm_mirror_moe_transport", "local_sort"
+            self.mirror_mode = ops.mirror or (
+                "allgather" if parallel.attn_dp_enabled else "local_sort"
             )
-            # Older checkpoints and launches may set decode on the HF config.
-            # An explicit backend choice wins, including the default low_latency.
-            if hasattr(config, "welm_decode_moe_transport"):
-                raw = (get_exec().moe.moe_ascend_ops_config or "").strip()
-                if "decode" not in json.loads(raw or "{}"):
-                    self.decode_mode = config.welm_decode_moe_transport
             if (
                 self.decode_mode not in ops.WELM_TRANSPORTS
                 or self.mirror_mode not in ops.WELM_TRANSPORTS
             ):
                 raise ValueError(
-                    "WeLM decode and mirror must be low_latency or local_sort"
+                    f"WeLM decode and mirror must be one of {ops.WELM_TRANSPORTS}"
                 )
-            if parallel.attn_dp_enabled and self.mirror_mode == "low_latency":
-                raise ValueError(
-                    "WeLM target EP with attention DP requires mirror=local_sort"
-                )
+            if parallel.attn_dp_enabled:
+                if self.mirror_mode != "allgather":
+                    raise ValueError(
+                        "WeLM target EP with attention DP requires mirror=allgather"
+                    )
+                if self.decode_mode not in ("allgather", "low_latency"):
+                    raise ValueError(
+                        "WeLM target EP with attention DP requires "
+                        "decode=allgather or low_latency"
+                    )
+            else:
+                if self.mirror_mode != "local_sort":
+                    raise ValueError(
+                        "WeLM target EP with attention TP requires mirror=local_sort"
+                    )
+                if self.decode_mode not in ("local_sort", "low_latency"):
+                    raise ValueError(
+                        "WeLM target EP with attention TP requires "
+                        "decode=local_sort or low_latency"
+                    )
 
         offload = get_exec().offload
         host = offload.ple_offload_embedding
@@ -1674,11 +1680,9 @@ class WelmModel(nn.Module):
                 mode = self.decode_mode
                 if group_extend:
                     mode = self.mirror_mode if suffix else "prefill"
-            # Local sort needs one common row order on all EP ranks. With DP
-            # distinct attention replicas contribute their own request segments.
-            cross_dp = parallel.attn_dp_size > 1 and (
-                mode == "local_sort" or not self.ep
-            )
+            # Non-EP DP attention gathers rows in the model; EP dispatch owns
+            # any cross-rank MoE communication.
+            cross_dp = parallel.attn_dp_size > 1 and not self.ep
             sharded = tp > 1 and (self.ep and mode != "local_sort" or cross_dp)
             partial = (
                 layer.self_attn(hidden, positions, fb, mirror_kv, tail, tiles)
@@ -1714,6 +1718,12 @@ class WelmModel(nn.Module):
                     hidden = layer.mlp(
                         gathered, mode, local_slice=slice(offset, offset + local_n)
                     )
+            elif mode == "allgather":
+                with get_forward().scoped(
+                    ascend_ops_transport="allgather",
+                    ascend_allgather_row_sizes=row_sizes,
+                ):
+                    hidden = layer.mlp(hidden, mode)
             elif mode == "prefill":
                 with get_forward().scoped(
                     is_extend_in_batch=True,

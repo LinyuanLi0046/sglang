@@ -272,11 +272,11 @@ class AscendOpsDispatcher(BaseDispatcher):
             )
         if transport == "local_sort":
             return self._dispatch_local_sort(hidden_states, topk_weights, topk_ids)
+        if transport == "allgather":
+            return self._dispatch_allgather(
+                hidden_states, topk_weights, topk_ids, self.tp_group
+            )
         if is_prefill:
-            if self.moe_ascend_ops_config.prefill == "allgather":
-                return self._dispatch_allgather(
-                    hidden_states, topk_weights, topk_ids, self.tp_group
-                )
             return self._dispatch_alltoallv(
                 hidden_states, topk_weights, topk_ids, self.tp_group
             )
@@ -565,7 +565,7 @@ class AscendOpsDispatcher(BaseDispatcher):
             self._ep_comm_name = name
         return self._ep_comm_name
 
-    # Prefill: AllGather
+    # AllGather
 
     @staticmethod
     def _allgather_row_sizes(local_rows: int, group, device) -> list[int]:
@@ -614,7 +614,7 @@ class AscendOpsDispatcher(BaseDispatcher):
         world_size = len(row_sizes)
         max_rows = max(row_sizes)
         if max_rows == 0:
-            raise RuntimeError("NPU prefill requires at least one global token")
+            raise RuntimeError("NPU AllGather requires at least one global token")
 
         equal_rows = min(row_sizes) == max_rows
 

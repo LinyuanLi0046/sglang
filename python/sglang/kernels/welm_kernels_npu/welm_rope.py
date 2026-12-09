@@ -10,6 +10,8 @@ import triton.language as tl
 from sglang.kernels.welm_kernels_npu.launch_utils import _get_num_sms
 
 _WELMV4_ROPE_PREFILL_TOKEN_BLOCK = 64
+# Triton kernels can only read module globals that are tl.constexpr instances.
+_WELMV4_ROPE_PREFILL_TOKEN_BLOCK_TL = tl.constexpr(_WELMV4_ROPE_PREFILL_TOKEN_BLOCK)
 _WELMV4_ROPE_PREFILL_EXACT64_THRESHOLD = 576
 _WELMV4_ROPE_PREFILL_ALL_M_THRESHOLD = 640
 _WELMV4_ROPE_PROGRAMS_PER_VECTOR_CORE = 8
@@ -87,7 +89,7 @@ def _welmv4_rope_segment_scan_npu(
     for request_id in range(batch_size):
         length = tl.load(segment_lengths_ptr + request_id)
         request_offset += length
-        tile_offset += tl.cdiv(length, _WELMV4_ROPE_PREFILL_TOKEN_BLOCK)
+        tile_offset += tl.cdiv(length, _WELMV4_ROPE_PREFILL_TOKEN_BLOCK_TL)
         tl.store(request_offsets_ptr + request_id + 1, request_offset)
         tl.store(tile_offsets_ptr + request_id + 1, tile_offset)
     tl.store(empty_count_ptr, capacity - tile_offset)
@@ -129,7 +131,7 @@ def _welmv4_rope_segment_emit_npu(
             request_id = low
             request_start = tl.load(request_offsets_ptr + request_id)
             request_tile_start = tl.load(tile_offsets_ptr + request_id)
-            token_start = request_start + _WELMV4_ROPE_PREFILL_TOKEN_BLOCK * (
+            token_start = request_start + _WELMV4_ROPE_PREFILL_TOKEN_BLOCK_TL * (
                 real_tile_id - request_tile_start
             )
             tl.store(segment_tile_starts_ptr + tile_id, token_start)

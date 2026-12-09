@@ -394,13 +394,17 @@ def _local_mirror_num_requests(
     return 0
 
 
-def _prepare_mirror_metadata(
+def _prepare_welm_row_metadata(
     batch: ScheduleBatch,
     mlp_sync_info: MLPSyncBatchInfo,
     model_runner: ModelRunner,
     require_mlp_tp_gather: bool,
 ) -> None:
-    """Resolve Mirror rows from the existing gather and normal padding rules."""
+    """Resolve all WeLM row geometry from the existing MLP sync."""
+    if not hasattr(model_runner.model.model, "has_mirror_tail"):
+        batch.welm_row_metadata = None
+        return
+
     mirror_num_requests = mlp_sync_info.global_mirror_num_requests
     if not require_mlp_tp_gather:
         mirror_num_requests = (
@@ -408,12 +412,11 @@ def _prepare_mirror_metadata(
             if mlp_sync_info.mirror_num_requests is None
             else [mlp_sync_info.mirror_num_requests]
         )
-    if mirror_num_requests is None:
-        batch.mirror_trim = None
-        batch.mirror_attn_tp_row_sizes_cpu = None
-        return
 
-    from sglang.srt.model_executor.forward_batch_info import resolve_mlp_sync_padding
+    from sglang.srt.model_executor.forward_batch_info import (
+        build_welm_layer_row_metadata,
+        resolve_mlp_sync_padding,
+    )
     from sglang.srt.speculative.spec_info import spec_scale_global_num_tokens
 
     # Match ForwardBatch.init_mlp_sync_metadata: local-only gather layouts must
@@ -425,26 +428,37 @@ def _prepare_mirror_metadata(
             normal_num_tokens,
             batch.global_num_tokens_for_logprob,
         )
-    normal_padded_rows, _, _, _ = resolve_mlp_sync_padding(
+    (
+        normal_padded_rows,
+        dp_padding_mode,
+        buffer_len,
+        materializes_dummy_extend,
+    ) = resolve_mlp_sync_padding(
         global_num_tokens=normal_num_tokens,
         is_extend_in_batch=mlp_sync_info.is_extend_in_batch,
         can_run_dp_prefill_cuda_graph=mlp_sync_info.can_run_prefill_cuda_graph,
         dp_spec_prefill_coordination_applied=batch.dp_spec_prefill_coordination_applied,
         model_runner=model_runner,
     )
-    batch.mirror_trim = [num_requests > 0 for num_requests in mirror_num_requests]
-    mirror_full_rows = [
-        num_requests if trim else normal_padded_rows[dp_rank]
-        for dp_rank, (num_requests, trim) in enumerate(
-            zip(mirror_num_requests, batch.mirror_trim, strict=True)
-        )
-    ]
-    attn_tp_size = mlp_sync_info.tp_size
-    batch.mirror_attn_tp_row_sizes_cpu = [
-        (rows + attn_tp_size - 1) // attn_tp_size
-        for rows in mirror_full_rows
-        for _ in range(attn_tp_size)
-    ]
+    if mirror_num_requests is None:
+        mirror_trim = [False] * len(normal_padded_rows)
+        mirror_full_rows = normal_padded_rows
+    else:
+        mirror_trim = [num_requests > 0 for num_requests in mirror_num_requests]
+        mirror_full_rows = [
+            num_requests if trim else normal_padded_rows[dp_rank]
+            for dp_rank, (num_requests, trim) in enumerate(
+                zip(mirror_num_requests, mirror_trim, strict=True)
+            )
+        ]
+    batch.welm_row_metadata = build_welm_layer_row_metadata(
+        normal_padded_rows,
+        mirror_full_rows=mirror_full_rows,
+        mirror_trim=mirror_trim,
+        dp_padding_mode=dp_padding_mode,
+        global_dp_buffer_len=buffer_len,
+        materializes_dummy_extend=materializes_dummy_extend,
+    )
 
 
 def _update_gather_batch(
@@ -959,7 +973,7 @@ def prepare_mlp_sync_batch_raw(
             draft_require_mlp_tp_gather,
             skip_global_metadata=not metadata_ready,
         )
-        _prepare_mirror_metadata(
+        _prepare_welm_row_metadata(
             batch_to_gather, mlp_sync_info, model_runner, require_mlp_tp_gather
         )
 

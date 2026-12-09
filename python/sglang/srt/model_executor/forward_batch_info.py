@@ -441,6 +441,118 @@ def resolve_mlp_sync_padding(
 
 
 @dataclass
+class WelmPhaseRowMetadata:
+    """Final Host communication geometry for one WeLM layer phase."""
+
+    full_rows_cpu: List[int]
+    attn_tp_row_sizes_cpu: List[int]
+    max_rows: int
+    shard_rows: int
+    padded_rows: int
+    residual_slice: slice
+    moe_local_slice: slice
+
+
+@dataclass
+class WelmLayerRowMetadata:
+    """Scheduler-prepared geometry consumed without derivation in layer loops."""
+
+    normal: WelmPhaseRowMetadata
+    mirror: WelmPhaseRowMetadata
+    can_trim: bool
+    dp_padding_mode: Optional[DpPaddingMode]
+    global_dp_buffer_len: Optional[int]
+    materializes_dummy_extend: bool
+
+
+def build_welm_layer_row_metadata(
+    normal_padded_rows: List[int],
+    *,
+    mirror_full_rows: Optional[List[int]] = None,
+    mirror_trim: Optional[List[bool]] = None,
+    dp_padding_mode: Optional[DpPaddingMode] = None,
+    global_dp_buffer_len: Optional[int] = None,
+    materializes_dummy_extend: bool = False,
+) -> WelmLayerRowMetadata:
+    """Build all WeLM row geometry once, before entering the model forward."""
+    parallel = get_parallel()
+    tp_size = parallel.attn_tp_size
+    dp_slot = dp_slot_in(normal_padded_rows)
+    if mirror_full_rows is None:
+        mirror_full_rows = normal_padded_rows
+    if mirror_trim is None:
+        mirror_trim = [False] * len(normal_padded_rows)
+
+    def _build_phase(full_rows: List[int]) -> WelmPhaseRowMetadata:
+        row_sizes = [
+            (rows + tp_size - 1) // tp_size
+            for rows in full_rows
+            for _ in range(tp_size)
+        ]
+        shard_rows = (full_rows[dp_slot] + tp_size - 1) // tp_size
+        max_rows = max(row_sizes)
+        residual_start = parallel.attn_tp_rank * shard_rows
+        moe_start = parallel.tp_rank * max_rows
+        return WelmPhaseRowMetadata(
+            full_rows_cpu=full_rows,
+            attn_tp_row_sizes_cpu=row_sizes,
+            max_rows=max_rows,
+            shard_rows=shard_rows,
+            padded_rows=shard_rows * tp_size,
+            residual_slice=slice(residual_start, residual_start + shard_rows),
+            moe_local_slice=slice(moe_start, moe_start + shard_rows),
+        )
+
+    normal = _build_phase(normal_padded_rows)
+    mirror = normal if not any(mirror_trim) else _build_phase(mirror_full_rows)
+    return WelmLayerRowMetadata(
+        normal=normal,
+        mirror=mirror,
+        can_trim=mirror_trim[dp_slot],
+        dp_padding_mode=dp_padding_mode,
+        global_dp_buffer_len=global_dp_buffer_len,
+        materializes_dummy_extend=materializes_dummy_extend,
+    )
+
+
+def prepare_welm_dummy_row_metadata(
+    forward_batch: ForwardBatch, model_runner: ModelRunner
+) -> None:
+    """Prepare capture/warmup geometry outside the model, without scheduler input."""
+    model = getattr(model_runner.model, "model", None)
+    if not hasattr(model, "has_mirror_tail"):
+        return
+    normal_rows = (
+        forward_batch.global_num_tokens_padded_cpu
+        or forward_batch.global_num_tokens_cpu
+        or [forward_batch._forward_num_tokens()]
+    )
+    can_trim = False
+    if get_parallel().attn_dp_size == 1:
+        from sglang.srt.layers.logits_processor import extend_reads_input_logprobs
+
+        can_trim = (
+            forward_batch.forward_mode.is_extend_without_speculative()
+            and normal_rows[0] > 0
+            and model.has_mirror_tail
+            and model.first_mirror < len(model.layers)
+            and not extend_reads_input_logprobs(forward_batch)
+        )
+    mirror_rows = (
+        [forward_batch.batch_size if can_trim else rows for rows in normal_rows]
+        if can_trim
+        else normal_rows
+    )
+    forward_batch.welm_row_metadata = build_welm_layer_row_metadata(
+        normal_rows,
+        mirror_full_rows=mirror_rows,
+        mirror_trim=[can_trim],
+        dp_padding_mode=forward_batch.dp_padding_mode,
+        global_dp_buffer_len=forward_batch.global_dp_buffer_len,
+    )
+
+
+@dataclass
 class DSV4OutCacheLoc:
     """Per-forward-pass KV cache allocation for DeepSeek-V4 on NPU.
 
@@ -824,9 +936,8 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     # global_num_tokens_cpu as published for the DP gather: attn-TP aligned and,
     # under MAX_LEN, padded to the max. None when the raw list already is.
     global_num_tokens_padded_cpu: Optional[List[int]] = None
-    # WeLM Mirror metadata resolved by the scheduler's existing MLP sync.
-    mirror_trim: Optional[List[bool]] = None
-    mirror_attn_tp_row_sizes_cpu: Optional[List[int]] = None
+    # Complete WeLM normal/mirror geometry from scheduler MLP sync or graph capture.
+    welm_row_metadata: Optional[WelmLayerRowMetadata] = None
     # Each DP rank's rows from a late-layer row switch on; None on steps that skip
     # the exchange.
     global_late_layer_num_tokens_cpu: Optional[List[int]] = None
@@ -1174,10 +1285,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             can_run_dp_draft_cuda_graph=batch.can_run_dp_draft_cuda_graph,
             can_run_dp_prefill_cuda_graph=batch.can_run_dp_prefill_cuda_graph,
             dp_prefill_cuda_graph_max_prefix_len=batch.dp_prefill_cuda_graph_max_prefix_len,
-            mirror_trim=getattr(batch, "mirror_trim", None),
-            mirror_attn_tp_row_sizes_cpu=getattr(
-                batch, "mirror_attn_tp_row_sizes_cpu", None
-            ),
+            welm_row_metadata=getattr(batch, "welm_row_metadata", None),
             global_forward_mode=batch.global_forward_mode,
             is_prefill_only=batch.is_prefill_only,
             beam=beam,
@@ -1884,22 +1992,30 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
 
         self._original_batch_size = self.batch_size
         dp_real_rows = list(self.global_num_tokens_cpu)
-        # MegaMoEv2 dispatch is rank-synchronous, so an idle rank still carries the
-        # one row _run_mega_routed fabricates for it. HIP-only, False elsewhere.
-        mega_moe_idle_materialize = _mega_moe_materializes_idle_rank(self)
-        (
-            global_num_tokens,
-            dp_padding_mode,
-            buffer_len,
-            materializes_dummy_extend,
-        ) = resolve_mlp_sync_padding(
-            global_num_tokens=self.global_num_tokens_cpu,
-            is_extend_in_batch=self.is_extend_in_batch,
-            can_run_dp_prefill_cuda_graph=self.can_run_dp_prefill_cuda_graph,
-            dp_spec_prefill_coordination_applied=self.dp_spec_prefill_coordination_applied,
-            model_runner=model_runner,
-            mega_moe_idle_materialize=mega_moe_idle_materialize,
-        )
+        row_metadata = self.welm_row_metadata
+        if row_metadata is not None:
+            # WeLM's scheduler MLP sync already resolved the final normal rows.
+            global_num_tokens = row_metadata.normal.full_rows_cpu
+            dp_padding_mode = row_metadata.dp_padding_mode
+            buffer_len = row_metadata.global_dp_buffer_len
+            materializes_dummy_extend = row_metadata.materializes_dummy_extend
+        else:
+            # MegaMoEv2 dispatch is rank-synchronous, so an idle rank still carries the
+            # one row _run_mega_routed fabricates for it. HIP-only, False elsewhere.
+            mega_moe_idle_materialize = _mega_moe_materializes_idle_rank(self)
+            (
+                global_num_tokens,
+                dp_padding_mode,
+                buffer_len,
+                materializes_dummy_extend,
+            ) = resolve_mlp_sync_padding(
+                global_num_tokens=self.global_num_tokens_cpu,
+                is_extend_in_batch=self.is_extend_in_batch,
+                can_run_dp_prefill_cuda_graph=self.can_run_dp_prefill_cuda_graph,
+                dp_spec_prefill_coordination_applied=self.dp_spec_prefill_coordination_applied,
+                model_runner=model_runner,
+                mega_moe_idle_materialize=mega_moe_idle_materialize,
+            )
         sync_group_size = len(global_num_tokens)
         self.dp_padding_mode = dp_padding_mode
 

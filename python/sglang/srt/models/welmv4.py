@@ -35,11 +35,7 @@ from sglang.srt.layers.linear import (
     ReplicatedLinear,
     RowParallelLinear,
 )
-from sglang.srt.layers.logits_processor import (
-    LogitsMetadata,
-    LogitsProcessor,
-    extend_reads_input_logprobs,
-)
+from sglang.srt.layers.logits_processor import LogitsMetadata, LogitsProcessor
 from sglang.srt.layers.moe import get_moe_a2a_backend, get_moe_ascend_ops_config
 from sglang.srt.layers.moe.ep_moe.layer import get_moe_impl_class
 from sglang.srt.layers.moe.fused_moe_triton import FusedMoE
@@ -1594,52 +1590,24 @@ class WelmModel(nn.Module):
         return result if n == hidden.shape[0] else torch.cat((result, hidden[n:]))
 
     def forward(self, ids, positions, fb, input_embeds=None):
-        from sglang.srt.layers.dp_attention import dp_slot_in, get_is_extend_in_batch
+        from sglang.srt.layers.dp_attention import get_is_extend_in_batch
         from sglang.srt.runtime_context import get_forward
 
         parallel = self.parallel
-        dp = parallel.attn_dp_size > 1
         extend = fb.forward_mode.is_extend_without_speculative()
         group_extend = (
             get_is_extend_in_batch() if parallel.attn_dp_enabled else extend
         )
-        if (
-            dp
-            and group_extend
-            and self.has_mirror_tail
-            and (fb.mirror_trim is None or fb.mirror_attn_tp_row_sizes_cpu is None)
-        ):
+        row_metadata = fb.welm_row_metadata
+        if row_metadata is None:
             raise RuntimeError(
-                "WeLM Mirror DP metadata must be prepared by scheduler MLP sync"
+                "WeLM row metadata must be prepared before model forward"
             )
 
         hidden = self.embed(ids, fb, input_embeds)
-        tp, rank = parallel.attn_tp_size, parallel.attn_tp_rank
+        tp = parallel.attn_tp_size
         rows = hidden.shape[0]
-        can_trim = (
-            extend
-            and rows > 0
-            and self.has_mirror_tail
-            and self.first_mirror < len(self.layers)
-            and not extend_reads_input_logprobs(fb)
-        )
-        if dp and group_extend and self.has_mirror_tail:
-            can_trim = fb.mirror_trim[dp_slot_in(fb.mirror_trim)]
-        dp_rows = fb.global_num_tokens_padded_cpu or fb.global_num_tokens_cpu or [rows]
-        # Normal-layer rows include the scheduler's physical DP padding. WeLM
-        # RS gives every attention-TP peer ceil(rows / tp), including its tail.
-        normal_rows = (
-            [(n + tp - 1) // tp for n in dp_rows for _ in range(tp)]
-            if dp
-            else [(rows + tp - 1) // tp] * tp
-        )
-        mirror_rows = normal_rows
-        if group_extend and self.has_mirror_tail:
-            if dp:
-                mirror_rows = fb.mirror_attn_tp_row_sizes_cpu
-            else:
-                n = fb.batch_size if can_trim else rows
-                mirror_rows = [(n + tp - 1) // tp] * tp
+        can_trim = row_metadata.can_trim
         residual = None
         previous_sharded = False
         mirror_kv = {}
@@ -1658,8 +1626,12 @@ class WelmModel(nn.Module):
                 residual = residual[tail]
                 rows = tail.numel()
             mirror = layer.layer_id >= self.first_mirror
-            row_sizes = mirror_rows if group_extend and mirror else normal_rows
-            max_rows = max(row_sizes)
+            geometry = (
+                row_metadata.mirror
+                if group_extend and mirror
+                else row_metadata.normal
+            )
+            row_sizes = geometry.attn_tp_row_sizes_cpu
             mode = "standard"
             if self.ep:
                 mode = self.decode_mode
@@ -1674,14 +1646,14 @@ class WelmModel(nn.Module):
                 if rows
                 else hidden
             )
-            shard_rows = (rows + tp - 1) // tp
+            shard_rows = geometry.shard_rows
             if sharded and rows:
                 partial = attn_tp_reduce_scatter(
-                    _pad_rows(partial, shard_rows * tp).contiguous()
+                    _pad_rows(partial, geometry.padded_rows).contiguous()
                 )
                 if not previous_sharded:
-                    residual = _pad_rows(residual, shard_rows * tp)[
-                        rank * shard_rows : (rank + 1) * shard_rows
+                    residual = _pad_rows(residual, geometry.padded_rows)[
+                        geometry.residual_slice
                     ]
             else:
                 if tp > 1 and rows:
@@ -1693,15 +1665,12 @@ class WelmModel(nn.Module):
             # shared in FP32 at the last layer.
             final = layer.layer_id == len(self.layers) - 1 and parallel.tp_size == 1
             if cross_dp:
-                width = max_rows
-                local_n = hidden.shape[0]
-                if width:
+                if geometry.max_rows:
                     gathered = parallel.tp_group.all_gather(
-                        _pad_rows(hidden, width).contiguous(), dim=0
+                        _pad_rows(hidden, geometry.max_rows).contiguous(), dim=0
                     )
-                    offset = parallel.tp_rank * width
                     hidden = layer.mlp(
-                        gathered, mode, local_slice=slice(offset, offset + local_n)
+                        gathered, mode, local_slice=geometry.moe_local_slice
                     )
             elif mode == "allgather":
                 with get_forward().scoped(

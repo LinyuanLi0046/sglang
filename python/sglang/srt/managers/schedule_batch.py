@@ -87,7 +87,10 @@ from sglang.srt.mem_cache.kv.alloc.demand import windows_retire_by_forward
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
 from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
 from sglang.srt.model_executor.encoder_swa_replay import resets_swa_window
-from sglang.srt.model_executor.forward_batch_info import direct_load_back_ints_to_device
+from sglang.srt.model_executor.forward_batch_info import (
+    WelmLayerRowMetadata,
+    direct_load_back_ints_to_device,
+)
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.observability.metrics_collector import DPBalanceStats, DPCooperationInfo
@@ -591,9 +594,8 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
     # For DP attention
     global_num_tokens: Optional[List[int]] = None
     global_num_tokens_for_logprob: Optional[List[int]] = None
-    # WeLM Mirror trim decisions and equal-RS row sizes from the same MLP sync.
-    mirror_trim: Optional[List[bool]] = None
-    mirror_attn_tp_row_sizes_cpu: Optional[List[int]] = None
+    # Complete WeLM normal/mirror geometry from the existing MLP sync.
+    welm_row_metadata: Optional[WelmLayerRowMetadata] = None
     # The draft model can use a different MoE A2A backend than the target.
     draft_global_num_tokens: Optional[List[int]] = None
     draft_global_num_tokens_for_logprob: Optional[List[int]] = None
@@ -1984,8 +1986,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             dp_spec_prefill_coordination_applied=self.dp_spec_prefill_coordination_applied,
             global_num_tokens=self.global_num_tokens,
             global_num_tokens_for_logprob=self.global_num_tokens_for_logprob,
-            mirror_trim=self.mirror_trim,
-            mirror_attn_tp_row_sizes_cpu=self.mirror_attn_tp_row_sizes_cpu,
+            welm_row_metadata=self.welm_row_metadata,
             can_run_decode_cuda_graph=self.can_run_decode_cuda_graph,
             can_run_dp_draft_cuda_graph=self.can_run_dp_draft_cuda_graph,
             can_run_dp_prefill_cuda_graph=self.can_run_dp_prefill_cuda_graph,

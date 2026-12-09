@@ -739,6 +739,10 @@ class ForwardFlags:
         "attn_tp_sequence_sharded": False,
         # Physical token rows in TP rank order for the current Ascend MoE call.
         "ascend_allgather_row_sizes": None,
+        # Transport the Ascend Ops dispatcher must use for this MoE call, or
+        # None to select by phase. A model sets it when a layer runs the decode
+        # transport inside an extend step (WeLM's Mirror suffix).
+        "ascend_ops_transport": None,
         # The batch of the current model forward, published by ModelRunner so
         # the EP dispatcher can derive an Ascend allgather row layout lazily.
         "forward_batch": None,

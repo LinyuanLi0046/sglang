@@ -1156,24 +1156,18 @@ class WelmMoE(nn.Module):
         return StandardTopKOutput(weights.float(), ids.int(), logits)
 
     def forward(
-        self, hidden, mode, *, local_slice=None, final_residual=None, mc2_capacity=None
+        self, hidden, mode, *, local_slice=None, final_residual=None
     ):
         if mode == "standard" and not hidden.shape[0]:
             return hidden
         topk = self.route(hidden)
-        if mode in ("local_sort", "low_latency"):
-            dispatcher = self.experts.dispatcher
-            if mode == "local_sort":
-                dispatched = dispatcher.dispatch_replicated(hidden, topk)
-            else:
-                dispatched = dispatcher.dispatch_low_latency(
-                    hidden, topk, padded_bs=mc2_capacity
-                )
-            combined = self.experts.run_moe_core(dispatched)
-            if mode == "local_sort":
-                routed = get_parallel().tp_group.all_reduce(combined.hidden_states)
-            else:
-                routed = dispatcher.combine(combined)
+        if self.ep and mode in ("local_sort", "low_latency"):
+            from sglang.srt.runtime_context import get_forward
+
+            # Decode steps and the prefill Mirror suffix name their transport
+            # explicitly; the Ascend dispatcher owns dispatch and combine.
+            with get_forward().scoped(ascend_ops_transport=mode):
+                routed = self.experts(hidden, topk)
         else:
             routed = self.experts(hidden, topk)
         if local_slice is not None and self.ep:
@@ -1746,9 +1740,6 @@ class WelmModel(nn.Module):
                     hidden,
                     mode,
                     final_residual=residual if final else None,
-                    mc2_capacity=(mc2_limit or max(1, max_rows))
-                    if mode == "low_latency"
-                    else None,
                 )
             if final:
                 residual = None

@@ -128,6 +128,7 @@ class _AllGatherState:
     input_dtype: torch.dtype
     topk_weights: Optional[torch.Tensor] = None
     expanded_row_idx: Optional[torch.Tensor] = None
+    local_sort: bool = False
 
 
 @dataclass
@@ -256,15 +257,21 @@ class AscendOpsDispatcher(BaseDispatcher):
         # Capture forces is_extend_in_batch False; the scope term keeps a
         # prefill graph on the prefill path instead of the decode MC2 path.
         is_prefill = get_is_extend_in_batch() or is_in_prefill_graph_scope()
-        mode = (
-            self.moe_ascend_ops_config.prefill
-            if is_prefill
-            else self.moe_ascend_ops_config.decode
-        )
-        if mode == "fused_op":
+        # A model may pin one transport for a layer (WeLM's Mirror suffix runs
+        # the decode transport inside an extend step). None selects by phase.
+        transport = get_forward().ascend_ops_transport
+        if transport is None:
+            transport = (
+                self.moe_ascend_ops_config.prefill
+                if is_prefill
+                else self.moe_ascend_ops_config.decode
+            )
+        if transport == "fused_op":
             return self._dispatch_fused_op(
                 hidden_states, topk_weights, topk_ids, is_prefill
             )
+        if transport == "local_sort":
+            return self._dispatch_local_sort(hidden_states, topk_weights, topk_ids)
         if is_prefill:
             if self.moe_ascend_ops_config.prefill == "allgather":
                 return self._dispatch_allgather(
@@ -276,6 +283,22 @@ class AscendOpsDispatcher(BaseDispatcher):
 
         return self._dispatch_low_latency(hidden_states, topk_weights, topk_ids)
 
+    def _dispatch_local_sort(self, hidden_states, topk_weights, topk_ids):
+        """Sort already replicated rows within this rank's expert range."""
+        return AscendOpsDispatchOutput(
+            hidden_states=hidden_states,
+            hidden_states_scale=None,
+            topk_weights=topk_weights,
+            topk_ids=topk_ids,
+            expert_tokens=None,
+            group_list_type=1,
+            exec_mode="local_sort",
+            quant_mode=self._quant_mode("routing", "low_latency"),
+            forward_state=_AllGatherState(
+                self.tp_group, [], hidden_states.dtype, local_sort=True
+            ),
+        )
+
     def combine(self, combine_input: CombineInput) -> torch.Tensor:
         if combine_input.format != CombineInputFormat.ASCEND_OPS:
             raise TypeError(
@@ -284,6 +307,8 @@ class AscendOpsDispatcher(BaseDispatcher):
             )
         state = combine_input.forward_state
         if isinstance(state, _AllGatherState):
+            if state.local_sort:
+                return self._combine_local_sort(combine_input.hidden_states)
             return self._combine_allgather(combine_input.hidden_states, state)
         if isinstance(state, _AllToAllVState):
             return self._combine_alltoallv(combine_input.hidden_states, state)
@@ -329,11 +354,6 @@ class AscendOpsDispatcher(BaseDispatcher):
         return hidden_states
 
     # Decode (MC2 low latency)
-
-    def dispatch_low_latency(self, hidden_states, topk_output, *, padded_bs):
-        """Dispatch an explicitly selected layer with a common MC2 capacity."""
-        weights, ids, _ = topk_output
-        return self._dispatch_mc2(hidden_states, ids, weights, padded_bs, "low_latency")
 
     def _dispatch_low_latency(self, hidden_states, topk_weights, topk_ids):
         num_tokens = hidden_states.shape[0]
@@ -580,21 +600,6 @@ class AscendOpsDispatcher(BaseDispatcher):
             )
         return row_sizes
 
-    def dispatch_replicated(self, hidden_states, topk_output):
-        """Sort already replicated rows within this rank's expert range."""
-        weights, ids, _ = topk_output
-        return AscendOpsDispatchOutput(
-            hidden_states=hidden_states,
-            hidden_states_scale=None,
-            topk_weights=weights,
-            topk_ids=ids,
-            expert_tokens=None,
-            group_list_type=1,
-            exec_mode="local_sort",
-            quant_mode=self._quant_mode("routing", "low_latency"),
-            forward_state=_AllGatherState(self.tp_group, [], hidden_states.dtype),
-        )
-
     def _dispatch_allgather(self, hidden_states, topk_weights, topk_ids, group):
         """Gather the full batch on every TP rank."""
         input_dtype = hidden_states.dtype
@@ -662,6 +667,10 @@ class AscendOpsDispatcher(BaseDispatcher):
             quant_mode=quant_mode,
             forward_state=state,
         )
+
+    def _combine_local_sort(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        """Sum partial expert outputs over TP; the rows are already replicated."""
+        return get_parallel().tp_group.all_reduce(hidden_states)
 
     def _combine_allgather(
         self, contributions: torch.Tensor, state: _AllGatherState

@@ -546,7 +546,7 @@ def prepare_welm_dummy_row_metadata(
     forward_batch.welm_row_metadata = build_welm_layer_row_metadata(
         normal_rows,
         mirror_full_rows=mirror_rows,
-        mirror_trim=[can_trim],
+        mirror_trim=[can_trim] * len(normal_rows),
         dp_padding_mode=forward_batch.dp_padding_mode,
         global_dp_buffer_len=forward_batch.global_dp_buffer_len,
     )

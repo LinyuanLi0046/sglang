@@ -193,6 +193,7 @@ class WelmFlashMetadata:
     scatter_swa: torch.Tensor | None
     max_q: int = 1
     real_tokens: int = 0
+    segment_tile_starts: Optional[torch.Tensor] = None
     mirror_q: tuple | None = None
     schedules: dict = field(default_factory=dict)
 
@@ -1171,6 +1172,17 @@ class AscendAttnBackend(AttentionBackend):
         cu_q = torch.empty(bs + 1, dtype=torch.int32, device=self.device)
         cu_q[:1].zero_()
         torch.cumsum(q_lens, dim=0, dtype=torch.int32, out=cu_q[1:])
+        from sglang.kernels.welm_kernels_npu.welm_rope import (
+            build_welmv4_rope_segment_tile_starts_npu,
+        )
+
+        segment_tile_starts = build_welmv4_rope_segment_tile_starts_npu(
+            q_lens,
+            segment_lengths_cpu=fb.extend_seq_lens_cpu,
+            batch_size=bs,
+            num_position_tokens=fb.positions.numel(),
+            ordinary_prefill=fb.spec_info is None,
+        )
         self.forward_metadata = WelmFlashMetadata(
             full,
             swa_pages,
@@ -1183,6 +1195,7 @@ class AscendAttnBackend(AttentionBackend):
             None if swa_slots is None else swa_slots.int(),
             max_q=max(fb.extend_seq_lens_cpu, default=1),
             real_tokens=real_tokens,
+            segment_tile_starts=segment_tile_starts,
         )
 
     def _prepare_quant_flash_attn_metadata(

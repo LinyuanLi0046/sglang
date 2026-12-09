@@ -64,7 +64,6 @@ from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.runtime_context import get_exec, get_parallel
 from sglang.srt.utils import is_npu
-from sglang.srt.utils.device import async_h2d_tensor
 from torch import nn
 from transformers import PretrainedConfig
 
@@ -77,10 +76,7 @@ if is_npu():
         welmv4_fused_rms_norm_residual_out_npu,
     )
     from sglang.kernels.welm_kernels_npu.sigmod_mul import inplace_sigmoid_mul_npu
-    from sglang.kernels.welm_kernels_npu.welm_rope import (
-        build_welmv4_rope_segment_tile_starts,
-        welmv4_inplace_rope_npu,
-    )
+    from sglang.kernels.welm_kernels_npu.welm_rope import welmv4_inplace_rope_npu
 
 
 class WelmV4InplaceRotaryEmbedding(RotaryEmbedding):
@@ -626,9 +622,9 @@ class WelmAttention(nn.Module):
         cos_sin_cache = self.rotary_emb.cos_sin_cache
         if mode in (ForwardMode.EXTEND, ForwardMode.MIXED):
             if mode == ForwardMode.EXTEND and forward_batch.batch_size == 1:
-                # EP's suffix padding need not have the same RoPE as position 0:
+                # EP's Mirror-layer padding need not have the RoPE of position 0:
                 # its outputs are ignored and its KV writes use the dummy slot.
-                # Only use per-row positions when extrapolating that suffix could
+                # Only use per-row positions when extrapolating that padding could
                 # exceed the table. Read existing CPU metadata, not device scalars.
                 positions_contiguous = (
                     forward_batch.extend_prefix_lens_cpu[0] + num_tokens
@@ -978,7 +974,7 @@ class WelmAttention(nn.Module):
             mirror_v if has_mirror else None,
         )
 
-    def forward(self, hidden, positions, batch, mirror_kv, tail, tiles):
+    def forward(self, hidden, positions, batch, mirror_kv, tail):
         md = get_attn_backend().forward_metadata
         # A fused launch writes every projected row. Eager DP can pad hidden
         # past the number of physical KV slots; use the unfused writer there.
@@ -1054,13 +1050,13 @@ class WelmAttention(nn.Module):
                 positions_are_contiguous=batch.batch_size == 1
                 and batch.forward_mode.is_extend_without_speculative()
                 and positions.numel() == md.real_tokens,
-                segment_tile_starts=tiles,
+                segment_tile_starts=md.segment_tile_starts,
             )
         else:
             q, k, v, raw_k, raw_v = fused
             if raw_k is not None:
                 mirror_kv[self.layer_id] = (raw_k, raw_v)
-        # The Mirror suffix can have B query rows and T KV rows. The ordinary
+        # Mirror layers can have B query rows and T KV rows. The ordinary
         # RadixAttention padding wrapper assumes identical leading dimensions.
         out = get_attn_backend().forward(
             q,
@@ -1162,7 +1158,7 @@ class WelmMoE(nn.Module):
         if self.ep and mode in ("local_sort", "low_latency", "allgather"):
             from sglang.srt.runtime_context import get_forward
 
-            # Decode steps and the prefill Mirror suffix name their transport
+            # Decode steps and the prefill Mirror layers name their transport
             # explicitly; the Ascend dispatcher owns dispatch and combine.
             with get_forward().scoped(ascend_ops_transport=mode):
                 routed = self.experts(hidden, topk)
@@ -1514,7 +1510,7 @@ class WelmModel(nn.Module):
             if t < config.num_hidden_layers:
                 self.pairs[s] = t
         self.first_mirror = min(self.pairs.values(), default=config.num_hidden_layers)
-        self.prunable = bool(self.pairs) and set(self.pairs.values()) == set(
+        self.has_mirror_tail = bool(self.pairs) and set(self.pairs.values()) == set(
             range(self.first_mirror, config.num_hidden_layers)
         )
         self.windows = get_welmv4_layerwise_sliding_windows(
@@ -1598,67 +1594,56 @@ class WelmModel(nn.Module):
         return result if n == hidden.shape[0] else torch.cat((result, hidden[n:]))
 
     def forward(self, ids, positions, fb, input_embeds=None):
-        from sglang.srt.layers.dp_attention import get_is_extend_in_batch
+        from sglang.srt.layers.dp_attention import dp_slot_in, get_is_extend_in_batch
         from sglang.srt.runtime_context import get_forward
 
-        hidden = self.embed(ids, fb, input_embeds)
         parallel = self.parallel
-        tp, rank = parallel.attn_tp_size, parallel.attn_tp_rank
+        dp = parallel.attn_dp_size > 1
         extend = fb.forward_mode.is_extend_without_speculative()
         group_extend = (
             get_is_extend_in_batch() if parallel.attn_dp_enabled else extend
         )
+        if (
+            dp
+            and group_extend
+            and self.has_mirror_tail
+            and (fb.mirror_trim is None or fb.mirror_attn_tp_row_sizes_cpu is None)
+        ):
+            raise RuntimeError(
+                "WeLM Mirror DP metadata must be prepared by scheduler MLP sync"
+            )
+
+        hidden = self.embed(ids, fb, input_embeds)
+        tp, rank = parallel.attn_tp_size, parallel.attn_tp_rank
         rows = hidden.shape[0]
         can_trim = (
             extend
             and rows > 0
-            and self.prunable
+            and self.has_mirror_tail
             and self.first_mirror < len(self.layers)
             and not extend_reads_input_logprobs(fb)
         )
-        dp = parallel.attn_dp_size > 1
+        if dp and group_extend and self.has_mirror_tail:
+            can_trim = fb.mirror_trim[dp_slot_in(fb.mirror_trim)]
         dp_rows = fb.global_num_tokens_padded_cpu or fb.global_num_tokens_cpu or [rows]
-        # Prefix rows already include the scheduler's physical DP padding. RS
-        # gives every attention-TP peer ceil(rows / tp) rows, including its tail.
-        prefix_rows = (
+        # Normal-layer rows include the scheduler's physical DP padding. WeLM
+        # RS gives every attention-TP peer ceil(rows / tp), including its tail.
+        normal_rows = (
             [(n + tp - 1) // tp for n in dp_rows for _ in range(tp)]
             if dp
             else [(rows + tp - 1) // tp] * tp
         )
-        suffix_rows = prefix_rows
-        if group_extend and self.prunable and self.first_mirror < len(self.layers):
-            n = fb.batch_size if can_trim else rows
-            own = (n + tp - 1) // tp
+        mirror_rows = normal_rows
+        if group_extend and self.has_mirror_tail:
             if dp:
-                # Only eager Mirror handoff needs new sizes. A rank requesting
-                # input logprobs keeps all its rows while another can trim to B.
-                # Exchange one host integer per rank once across all suffix layers.
-                import torch.distributed as dist
-
-                local = torch.tensor([own], dtype=torch.int64, device="cpu")
-                counts = torch.empty(parallel.tp_size, dtype=torch.int64, device="cpu")
-                dist.all_gather_into_tensor(
-                    counts, local, group=parallel.tp_group.cpu_group
-                )
-                suffix_rows = counts.tolist()
+                mirror_rows = fb.mirror_attn_tp_row_sizes_cpu
             else:
-                suffix_rows = [own] * tp
+                n = fb.batch_size if can_trim else rows
+                mirror_rows = [(n + tp - 1) // tp] * tp
         residual = None
         previous_sharded = False
         mirror_kv = {}
-        tiles = tail = None
-        if extend and rows and fb.batch_size > 1:
-            starts = build_welmv4_rope_segment_tile_starts(
-                fb.extend_seq_lens_cpu,
-                batch_size=fb.batch_size,
-                num_position_tokens=positions.numel(),
-                ordinary_prefill=True,
-            )
-            if starts is not None:
-                tiles = async_h2d_tensor(
-                    torch.tensor(starts, dtype=torch.int32, device="cpu"),
-                    positions.device,
-                )
+        tail = None
         for layer in self.layers:
             hidden, residual = layer.prepare_attention(hidden, residual)
             if previous_sharded and rows:
@@ -1672,20 +1657,20 @@ class WelmModel(nn.Module):
                     previous_sharded = False
                 residual = residual[tail]
                 rows = tail.numel()
-            suffix = layer.layer_id >= self.first_mirror
-            row_sizes = suffix_rows if group_extend and suffix else prefix_rows
+            mirror = layer.layer_id >= self.first_mirror
+            row_sizes = mirror_rows if group_extend and mirror else normal_rows
             max_rows = max(row_sizes)
             mode = "standard"
             if self.ep:
                 mode = self.decode_mode
                 if group_extend:
-                    mode = self.mirror_mode if suffix else "prefill"
+                    mode = self.mirror_mode if mirror else "prefill"
             # Non-EP DP attention gathers rows in the model; EP dispatch owns
             # any cross-rank MoE communication.
             cross_dp = parallel.attn_dp_size > 1 and not self.ep
             sharded = tp > 1 and (self.ep and mode != "local_sort" or cross_dp)
             partial = (
-                layer.self_attn(hidden, positions, fb, mirror_kv, tail, tiles)
+                layer.self_attn(hidden, positions, fb, mirror_kv, tail)
                 if rows
                 else hidden
             )

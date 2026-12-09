@@ -376,6 +376,70 @@ def prefill_graph_tolerates_sum_len() -> bool:
     return not (is_dsa_enable_prefill_cp() or is_mla_cp_enabled())
 
 
+def resolve_mlp_sync_padding(
+    *,
+    global_num_tokens: List[int],
+    is_extend_in_batch: bool,
+    can_run_dp_prefill_cuda_graph: bool,
+    dp_spec_prefill_coordination_applied: bool,
+    model_runner: ModelRunner,
+    mega_moe_idle_materialize: bool = False,
+) -> Tuple[List[int], DpPaddingMode, int, bool]:
+    """Resolve normal MLP row counts without mutating the forward batch."""
+    global_num_tokens = list(global_num_tokens)
+    if mega_moe_idle_materialize:
+        global_num_tokens = [1] * len(global_num_tokens)
+    sync_group_size = len(global_num_tokens)
+    attn_tp_size = get_parallel().attn_tp_size
+
+    for i in range(sync_group_size):
+        # The reduce-scatter across attention TP requires aligned row counts.
+        global_num_tokens[i] = ceil_align(global_num_tokens[i], attn_tp_size)
+
+    dp_padding_mode = DpPaddingMode.get_dp_padding_mode(
+        is_extend_in_batch, global_num_tokens
+    )
+    if _elastic_should_preserve_local_token_counts(
+        model_runner=model_runner,
+        dp_padding_mode=dp_padding_mode,
+        global_num_tokens=global_num_tokens,
+    ):
+        # Joined ranks require real token counts instead of MAX_LEN padding.
+        dp_padding_mode = DpPaddingMode.SUM_LEN
+
+    # Prefill graphs use one rank-coupled capture bucket across the DP group.
+    prefill_cg = get_exec().graph.cuda_graph_config.prefill
+    max_len_with_idle_allowed = (
+        min(global_num_tokens) > 0
+        if envs.SGLANG_ENABLE_PREFILL_GRAPH_IDLE_RANK_EAGER.get()
+        else True
+    )
+    if (
+        can_run_dp_prefill_cuda_graph
+        and is_extend_in_batch
+        and prefill_cg.bs
+        and max(global_num_tokens) <= max(prefill_cg.bs)
+        and max_len_with_idle_allowed
+        and not prefill_graph_tolerates_sum_len()
+    ):
+        dp_padding_mode = DpPaddingMode.MAX_LEN
+        bucket = min(size for size in prefill_cg.bs if size >= max(global_num_tokens))
+        global_num_tokens = [bucket] * sync_group_size
+    if dp_spec_prefill_coordination_applied:
+        dp_padding_mode = DpPaddingMode.SUM_LEN
+
+    materializes_dummy_extend = mega_moe_idle_materialize or (
+        is_extend_in_batch and dp_padding_mode.is_max_len()
+    )
+    if dp_padding_mode.is_max_len():
+        max_num_tokens = max(global_num_tokens)
+        global_num_tokens = [max_num_tokens] * sync_group_size
+        buffer_len = max_num_tokens * sync_group_size
+    else:
+        buffer_len = sum(global_num_tokens)
+    return global_num_tokens, dp_padding_mode, buffer_len, materializes_dummy_extend
+
+
 @dataclass
 class DSV4OutCacheLoc:
     """Per-forward-pass KV cache allocation for DeepSeek-V4 on NPU.
@@ -760,6 +824,9 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     # global_num_tokens_cpu as published for the DP gather: attn-TP aligned and,
     # under MAX_LEN, padded to the max. None when the raw list already is.
     global_num_tokens_padded_cpu: Optional[List[int]] = None
+    # WeLM Mirror metadata resolved by the scheduler's existing MLP sync.
+    mirror_trim: Optional[List[bool]] = None
+    mirror_attn_tp_row_sizes_cpu: Optional[List[int]] = None
     # Each DP rank's rows from a late-layer row switch on; None on steps that skip
     # the exchange.
     global_late_layer_num_tokens_cpu: Optional[List[int]] = None
@@ -1107,6 +1174,10 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             can_run_dp_draft_cuda_graph=batch.can_run_dp_draft_cuda_graph,
             can_run_dp_prefill_cuda_graph=batch.can_run_dp_prefill_cuda_graph,
             dp_prefill_cuda_graph_max_prefix_len=batch.dp_prefill_cuda_graph_max_prefix_len,
+            mirror_trim=getattr(batch, "mirror_trim", None),
+            mirror_attn_tp_row_sizes_cpu=getattr(
+                batch, "mirror_attn_tp_row_sizes_cpu", None
+            ),
             global_forward_mode=batch.global_forward_mode,
             is_prefill_only=batch.is_prefill_only,
             beam=beam,
@@ -1812,90 +1883,25 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
         assert self.global_num_tokens_for_logprob_cpu is not None
 
         self._original_batch_size = self.batch_size
-        global_num_tokens = list(self.global_num_tokens_cpu)
         dp_real_rows = list(self.global_num_tokens_cpu)
         # MegaMoEv2 dispatch is rank-synchronous, so an idle rank still carries the
         # one row _run_mega_routed fabricates for it. HIP-only, False elsewhere.
         mega_moe_idle_materialize = _mega_moe_materializes_idle_rank(self)
-        if mega_moe_idle_materialize:
-            global_num_tokens = [1] * len(global_num_tokens)
-        sync_group_size = len(global_num_tokens)
-        attn_tp_size = get_parallel().attn_tp_size
-
-        for i in range(sync_group_size):
-            # make sure that the padded length is divisible by attn_tp_size because we may need reduce-scatter across attn_tp dim.
-            # there is no reduce-scatter in LM logprob, so we do not need to adjust the padded length for logprob
-            global_num_tokens[i] = ceil_align(global_num_tokens[i], attn_tp_size)
-
-        dp_padding_mode = DpPaddingMode.get_dp_padding_mode(
-            self.is_extend_in_batch, global_num_tokens
-        )
-        if _elastic_should_preserve_local_token_counts(
+        (
+            global_num_tokens,
+            dp_padding_mode,
+            buffer_len,
+            materializes_dummy_extend,
+        ) = resolve_mlp_sync_padding(
+            global_num_tokens=self.global_num_tokens_cpu,
+            is_extend_in_batch=self.is_extend_in_batch,
+            can_run_dp_prefill_cuda_graph=self.can_run_dp_prefill_cuda_graph,
+            dp_spec_prefill_coordination_applied=self.dp_spec_prefill_coordination_applied,
             model_runner=model_runner,
-            dp_padding_mode=dp_padding_mode,
-            global_num_tokens=global_num_tokens,
-        ):
-            # Joined ranks require real token counts instead of MAX_LEN padding.
-            dp_padding_mode = DpPaddingMode.SUM_LEN
-        # Prefill CUDA graphs require every DP rank to run the same captured
-        # shape. Under SUM_LEN each rank pads to its own local token
-        # count and can select a different capture bucket. This mismatches the
-        # rank-coupled communication geometry: DP gather/combine uses
-        # all_gather_into_tensor / reduce_scatter_tensor, while MoE backends may
-        # use A2A dispatch/combine. Force MAX_LEN so every rank pads to the global
-        # max and picks the same bucket.
-        #
-        # Larger prefills fall back to eager and keep the memory-efficient
-        # SUM_LEN. global_num_tokens is identical across ranks (all-gathered),
-        # so the decision is consistent cluster-wide.
-        #
-        # Opt-in: with the env set, an idle (zero-token) DP rank keeps SUM_LEN
-        # instead of being padded to the capture bucket, so the step runs
-        # eagerly with only the rows that exist.  Off keeps the MAX_LEN path
-        # used by GPU prefill on MoE-TP; turn on for EP prefill (e.g. Ascend
-        # ascend_ops).
-        prefill_cg = get_exec().graph.cuda_graph_config.prefill
-        max_len_with_idle_allowed = (
-            min(global_num_tokens) > 0
-            if envs.SGLANG_ENABLE_PREFILL_GRAPH_IDLE_RANK_EAGER.get()
-            else True
+            mega_moe_idle_materialize=mega_moe_idle_materialize,
         )
-        if (
-            self.can_run_dp_prefill_cuda_graph
-            and self.is_extend_in_batch
-            and prefill_cg.bs
-            and max(global_num_tokens) <= max(prefill_cg.bs)
-            and max_len_with_idle_allowed
-            and not prefill_graph_tolerates_sum_len()
-        ):
-            dp_padding_mode = DpPaddingMode.MAX_LEN
-            # Keep every DP rank on the same captured token bucket. The raw
-            # global maximum can sit between buckets, while the BCG replay
-            # requires a common padded shape for MoE collectives and attention.
-            bucket = min(
-                size for size in prefill_cg.bs if size >= max(global_num_tokens)
-            )
-            global_num_tokens = [bucket] * sync_group_size
-        if self.dp_spec_prefill_coordination_applied:
-            # Preserve each rank's forward mode on coordinated steps.
-            dp_padding_mode = DpPaddingMode.SUM_LEN
+        sync_group_size = len(global_num_tokens)
         self.dp_padding_mode = dp_padding_mode
-        # Read once here, where dp_padding_mode is final: the idle-row branch
-        # below runs after another arm may have rewritten self.forward_mode.
-        materializes_dummy_extend = mega_moe_idle_materialize or (
-            self.is_extend_in_batch and dp_padding_mode.is_max_len()
-        )
-
-        if dp_padding_mode.is_max_len():
-            # when DP gather mode is all gather, we will use
-            # all_gather_into_tensor to gather hidden states, where transferred
-            # tokens should be padded to the same length. We will also use
-            # reduce-scatter instead of all-reduce after MLP.
-            max_num_tokens = max(global_num_tokens)
-            global_num_tokens = [max_num_tokens] * sync_group_size
-            buffer_len = max_num_tokens * sync_group_size
-        else:
-            buffer_len = sum(global_num_tokens)
 
         num_tokens = global_num_tokens[dp_slot_in(global_num_tokens)]
 

@@ -373,15 +373,25 @@ class LogitsProcessorOutput:
                     sequences[i] = [row for span in spans for row in span.tolist()]
 
 
+def extend_lengths_read_input_logprobs(
+    return_logprob: bool,
+    extend_lens,
+    extend_logprob_start_lens,
+) -> bool:
+    """Length-based core shared by ScheduleBatch and ForwardBatch."""
+    return return_logprob and any(
+        extend_len > start_len
+        for extend_len, start_len in zip(extend_lens, extend_logprob_start_lens)
+    )
+
+
 def extend_reads_input_logprobs(forward_batch: ForwardBatch) -> bool:
     """Whether an extend batch returns logprobs for some token before a
     segment's last, so the LM head reads more than the last rows."""
-    return forward_batch.return_logprob and any(
-        extend_len > start_len
-        for extend_len, start_len in zip(
-            forward_batch.extend_seq_lens_cpu,
-            forward_batch.extend_logprob_start_lens_cpu,
-        )
+    return extend_lengths_read_input_logprobs(
+        forward_batch.return_logprob,
+        forward_batch.extend_seq_lens_cpu,
+        forward_batch.extend_logprob_start_lens_cpu,
     )
 
 

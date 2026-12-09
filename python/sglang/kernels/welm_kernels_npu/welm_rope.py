@@ -69,6 +69,128 @@ def build_welmv4_rope_segment_tile_starts(
     return tile_starts
 
 
+@triton.jit(do_not_specialize=["batch_size", "capacity"])
+def _welmv4_rope_segment_scan_npu(
+    segment_lengths_ptr: tl.tensor,
+    request_offsets_ptr: tl.tensor,
+    tile_offsets_ptr: tl.tensor,
+    empty_count_ptr: tl.tensor,
+    segment_tile_starts_ptr: tl.tensor,
+    batch_size: int,
+    capacity: int,
+):
+    """Scan request/tile offsets and write the fixed-buffer sentinel."""
+    request_offset = 0
+    tile_offset = 0
+    tl.store(request_offsets_ptr, 0)
+    tl.store(tile_offsets_ptr, 0)
+    for request_id in range(batch_size):
+        length = tl.load(segment_lengths_ptr + request_id)
+        request_offset += length
+        tile_offset += tl.cdiv(length, _WELMV4_ROPE_PREFILL_TOKEN_BLOCK)
+        tl.store(request_offsets_ptr + request_id + 1, request_offset)
+        tl.store(tile_offsets_ptr + request_id + 1, tile_offset)
+    tl.store(empty_count_ptr, capacity - tile_offset)
+    tl.store(segment_tile_starts_ptr + capacity, request_offset)
+
+
+@triton.jit(do_not_specialize=["batch_size", "search_steps", "capacity"])
+def _welmv4_rope_segment_emit_npu(
+    request_offsets_ptr: tl.tensor,
+    tile_offsets_ptr: tl.tensor,
+    empty_count_ptr: tl.tensor,
+    segment_tile_starts_ptr: tl.tensor,
+    batch_size: int,
+    search_steps: int,
+    capacity: int,
+):
+    """Emit leading-empty and real 64-token request tiles with a bounded grid."""
+    empty_count = tl.load(empty_count_ptr)
+    for tile_id in tl.range(
+        tl.program_id(0), capacity, tl.num_programs(0), num_stages=1
+    ):
+        if tile_id < empty_count:
+            tl.store(segment_tile_starts_ptr + tile_id, 0)
+        else:
+            real_tile_id = tile_id - empty_count
+            # upper_bound(tile_offsets[1:], real_tile_id) - 1. Zero-length
+            # requests are skipped, although the wrapper currently requires >0.
+            low = 0
+            high = batch_size
+            # Ascend supports dynamic for+if, not while. floor(log2(B)) + 1
+            # iterations cover every upper_bound search, including powers of two.
+            for _ in range(search_steps):
+                if low < high:
+                    mid = (low + high) // 2
+                    if tl.load(tile_offsets_ptr + mid + 1) <= real_tile_id:
+                        low = mid + 1
+                    else:
+                        high = mid
+            request_id = low
+            request_start = tl.load(request_offsets_ptr + request_id)
+            request_tile_start = tl.load(tile_offsets_ptr + request_id)
+            token_start = request_start + _WELMV4_ROPE_PREFILL_TOKEN_BLOCK * (
+                real_tile_id - request_tile_start
+            )
+            tl.store(segment_tile_starts_ptr + tile_id, token_start)
+
+
+def build_welmv4_rope_segment_tile_starts_npu(
+    segment_lengths: torch.Tensor,
+    *,
+    segment_lengths_cpu: Optional[Sequence[int]],
+    batch_size: int,
+    num_position_tokens: int,
+    ordinary_prefill: bool,
+) -> Optional[torch.Tensor]:
+    """Build a fixed-capacity device tile list without host/device transfers."""
+    if (
+        not ordinary_prefill
+        or batch_size <= 1
+        or segment_lengths_cpu is None
+        or len(segment_lengths_cpu) != batch_size
+        or segment_lengths.numel() != batch_size
+    ):
+        return None
+    lengths = [int(length) for length in segment_lengths_cpu]
+    if any(length <= 0 for length in lengths):
+        return None
+    num_tokens = sum(lengths)
+    if num_tokens <= 0 or num_tokens != num_position_tokens:
+        return None
+
+    # sum(ceil(length / 64)) <= ceil(sum(length) / 64) + B - 1.
+    # Unused leading entries become empty [0, 0) tiles, so consumers can use
+    # the fixed shape directly without learning the exact device-side count.
+    capacity = (
+        triton.cdiv(num_tokens, _WELMV4_ROPE_PREFILL_TOKEN_BLOCK) + batch_size - 1
+    )
+    device = segment_lengths.device
+    request_offsets = torch.empty(batch_size + 1, dtype=torch.int32, device=device)
+    tile_offsets = torch.empty(batch_size + 1, dtype=torch.int32, device=device)
+    empty_count = torch.empty(1, dtype=torch.int32, device=device)
+    segment_tile_starts = torch.empty(capacity + 1, dtype=torch.int32, device=device)
+    _welmv4_rope_segment_scan_npu[(1,)](
+        segment_lengths,
+        request_offsets,
+        tile_offsets,
+        empty_count,
+        segment_tile_starts,
+        batch_size,
+        capacity,
+    )
+    _welmv4_rope_segment_emit_npu[(min(capacity, 65535),)](
+        request_offsets,
+        tile_offsets,
+        empty_count,
+        segment_tile_starts,
+        batch_size,
+        batch_size.bit_length(),
+        capacity,
+    )
+    return segment_tile_starts
+
+
 @triton.jit
 def _rope_npu(
     data_ptr: tl.tensor,

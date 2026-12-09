@@ -24,7 +24,6 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple, Union
 import torch
 import torch.nn.functional as F
 from sglang.srt.configs.model_config import get_welmv4_layerwise_sliding_windows
-from sglang.srt.environ import envs
 from sglang.srt.layers.layer_boundary.adapters.attention import attn_tp_gather
 from sglang.srt.layers.layer_boundary.ops import (
     attn_tp_all_reduce,
@@ -1411,6 +1410,10 @@ class WelmModel(nn.Module):
                 raise ValueError(
                     "WeLM decode and mirror must be low_latency or local_sort"
                 )
+            if parallel.attn_dp_enabled and self.mirror_mode == "low_latency":
+                raise ValueError(
+                    "WeLM target EP with attention DP requires mirror=local_sort"
+                )
 
         offload = get_exec().offload
         host = offload.ple_offload_embedding
@@ -1634,21 +1637,6 @@ class WelmModel(nn.Module):
                 suffix_rows = counts.tolist()
             else:
                 suffix_rows = [own] * tp
-        mc2_limit = (
-            envs.SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK.get()
-            if self.ep
-            else None
-        )
-        if (
-            self.ep
-            and not group_extend
-            and self.decode_mode == "low_latency"
-            and mc2_limit
-            and max(prefix_rows) > mc2_limit
-        ):
-            raise ValueError(
-                f"WeLM decode needs {max(prefix_rows)} rows per rank, exceeding MC2 capacity {mc2_limit}"
-            )
         residual = None
         previous_sharded = False
         mirror_kv = {}
@@ -1686,8 +1674,6 @@ class WelmModel(nn.Module):
                 mode = self.decode_mode
                 if group_extend:
                     mode = self.mirror_mode if suffix else "prefill"
-                    if mode == "low_latency" and mc2_limit and max_rows > mc2_limit:
-                        mode = "prefill"
             # Local sort needs one common row order on all EP ranks. With DP
             # distinct attention replicas contribute their own request segments.
             cross_dp = parallel.attn_dp_size > 1 and (

@@ -392,12 +392,12 @@ def load_model_with_memory_saver(
         ops = get_moe_ascend_ops_config()
         architectures = model_config.hf_config.architectures or ()
         if (
-            (ops.decode in ("local_sort", "allgather") or ops.mirror is not None)
+            (ops.decode in ("allreduce", "allgather") or ops.mirror is not None)
             and get_moe_a2a_backend().is_ascend_ops()
             and "WeLMV4MoeForCausalLM" not in architectures
         ):
             raise ValueError(
-                "--moe-ascend-ops-config decode=local_sort/allgather and the "
+                "--moe-ascend-ops-config decode=allreduce/allgather and the "
                 f"mirror field require WeLMV4MoeForCausalLM, got {architectures}"
             )
 

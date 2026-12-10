@@ -128,7 +128,7 @@ class _AllGatherState:
     input_dtype: torch.dtype
     topk_weights: Optional[torch.Tensor] = None
     expanded_row_idx: Optional[torch.Tensor] = None
-    local_sort: bool = False
+    allreduce: bool = False
 
 
 @dataclass
@@ -270,8 +270,8 @@ class AscendOpsDispatcher(BaseDispatcher):
             return self._dispatch_fused_op(
                 hidden_states, topk_weights, topk_ids, is_prefill
             )
-        if transport == "local_sort":
-            return self._dispatch_local_sort(hidden_states, topk_weights, topk_ids)
+        if transport == "allreduce":
+            return self._dispatch_allreduce(hidden_states, topk_weights, topk_ids)
         if transport == "allgather":
             return self._dispatch_allgather(
                 hidden_states, topk_weights, topk_ids, self.tp_group
@@ -283,7 +283,7 @@ class AscendOpsDispatcher(BaseDispatcher):
 
         return self._dispatch_low_latency(hidden_states, topk_weights, topk_ids)
 
-    def _dispatch_local_sort(self, hidden_states, topk_weights, topk_ids):
+    def _dispatch_allreduce(self, hidden_states, topk_weights, topk_ids):
         """Sort already replicated rows within this rank's expert range."""
         return AscendOpsDispatchOutput(
             hidden_states=hidden_states,
@@ -292,10 +292,10 @@ class AscendOpsDispatcher(BaseDispatcher):
             topk_ids=topk_ids,
             expert_tokens=None,
             group_list_type=1,
-            exec_mode="local_sort",
+            exec_mode="allreduce",
             quant_mode=self._quant_mode("routing", "low_latency"),
             forward_state=_AllGatherState(
-                self.tp_group, [], hidden_states.dtype, local_sort=True
+                self.tp_group, [], hidden_states.dtype, allreduce=True
             ),
         )
 
@@ -307,8 +307,8 @@ class AscendOpsDispatcher(BaseDispatcher):
             )
         state = combine_input.forward_state
         if isinstance(state, _AllGatherState):
-            if state.local_sort:
-                return self._combine_local_sort(combine_input.hidden_states)
+            if state.allreduce:
+                return self._combine_allreduce(combine_input.hidden_states)
             return self._combine_allgather(combine_input.hidden_states, state)
         if isinstance(state, _AllToAllVState):
             return self._combine_alltoallv(combine_input.hidden_states, state)
@@ -668,7 +668,7 @@ class AscendOpsDispatcher(BaseDispatcher):
             forward_state=state,
         )
 
-    def _combine_local_sort(self, hidden_states: torch.Tensor) -> torch.Tensor:
+    def _combine_allreduce(self, hidden_states: torch.Tensor) -> torch.Tensor:
         """Sum partial expert outputs over TP; the rows are already replicated."""
         return get_parallel().tp_group.all_reduce(hidden_states)
 

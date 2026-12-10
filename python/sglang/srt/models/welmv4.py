@@ -384,7 +384,6 @@ def _get_welm_fused_qkv_mx_program(
 _WELMV4_FUSED_QKV_DECODE_PROGRAMS = {}
 
 
-@torch.compiler.disable
 def _get_welm_fused_qkv_decode_program(
     device: Any,
     attn_tp_size: int,
@@ -971,7 +970,7 @@ class WelmAttention(nn.Module):
         )
 
     def forward(self, hidden, positions, batch, mirror_kv, tail):
-        md = get_attn_backend().forward_metadata
+        forward_metadata = get_attn_backend().forward_metadata
         # A fused launch writes every projected row. Eager DP can pad hidden
         # past the number of physical KV slots; use the unfused writer there.
         group = get_parallel()
@@ -990,7 +989,7 @@ class WelmAttention(nn.Module):
             and hidden.dtype == torch.bfloat16
             and self.rotary_emb.cos_sin_cache.dtype == torch.float32
             and self.k_norm.weight.dtype == torch.bfloat16
-            and md.full_out_cache_loc_int64.numel() == hidden.shape[0]
+            and forward_metadata.full_out_cache_loc_int64.numel() == hidden.shape[0]
             and (
                 batch.forward_mode.is_decode()
                 or (tp == 4 and not group.attn_dp_enabled)
@@ -1045,8 +1044,8 @@ class WelmAttention(nn.Module):
                 last_index=tail,
                 positions_are_contiguous=batch.batch_size == 1
                 and batch.forward_mode.is_extend_without_speculative()
-                and positions.numel() == md.real_tokens,
-                segment_tile_starts=md.segment_tile_starts,
+                and positions.numel() == forward_metadata.real_tokens,
+                segment_tile_starts=forward_metadata.segment_tile_starts,
             )
         else:
             q, k, v, raw_k, raw_v = fused
@@ -1151,7 +1150,7 @@ class WelmMoE(nn.Module):
         if mode == "standard" and not hidden.shape[0]:
             return hidden
         topk = self.route(hidden)
-        if self.ep and mode in ("local_sort", "low_latency", "allgather"):
+        if self.ep and mode in ("allreduce", "low_latency", "allgather"):
             from sglang.srt.runtime_context import get_forward
 
             # Decode steps and the prefill Mirror layers name their transport
@@ -1383,7 +1382,7 @@ class WelmModel(nn.Module):
 
             self.decode_mode = ops.decode
             self.mirror_mode = ops.mirror or (
-                "allgather" if parallel.attn_dp_enabled else "local_sort"
+                "allgather" if parallel.attn_dp_enabled else "allreduce"
             )
             if (
                 self.decode_mode not in ops.WELM_TRANSPORTS
@@ -1403,14 +1402,14 @@ class WelmModel(nn.Module):
                         "decode=allgather or low_latency"
                     )
             else:
-                if self.mirror_mode != "local_sort":
+                if self.mirror_mode != "allreduce":
                     raise ValueError(
-                        "WeLM target EP with attention TP requires mirror=local_sort"
+                        "WeLM target EP with attention TP requires mirror=allreduce"
                     )
-                if self.decode_mode not in ("local_sort", "low_latency"):
+                if self.decode_mode not in ("allreduce", "low_latency"):
                     raise ValueError(
                         "WeLM target EP with attention TP requires "
-                        "decode=local_sort or low_latency"
+                        "decode=allreduce or low_latency"
                     )
 
         offload = get_exec().offload
@@ -1525,12 +1524,12 @@ class WelmModel(nn.Module):
         )
         self.norm = WelmV4FusedRMSNorm(config.hidden_size, config.rms_norm_eps)
 
-    def embed(self, ids, fb, input_embeds):
+    def embed(self, ids, forward_batch, input_embeds):
         hidden = self.embed_tokens(ids) if input_embeds is None else input_embeds
         if (
             not self.oe_vocab_sizes
             or not ids.numel()
-            or getattr(fb, "_original_batch_size", None) == 0
+            or getattr(forward_batch, "_original_batch_size", None) == 0
         ):
             return hidden
         from sglang.kernels.welm_kernels_npu.oe_lookup import (
@@ -1539,27 +1538,27 @@ class WelmModel(nn.Module):
             welmv4_oe_hash_prefill_4way_npu,
         )
 
-        info = fb.ngram_embedding_info
+        info = forward_batch.ngram_embedding_info
         if info is None:
             raise ValueError(
                 "WeLM OE tables require the request token history in ForwardBatch"
             )
         n = ids.numel()
-        if fb._original_num_tokens is not None:
-            n = min(n, fb._original_num_tokens)
-        elif fb.forward_mode.is_extend_without_speculative():
-            n = min(n, sum(fb.extend_seq_lens_cpu))
+        if forward_batch._original_num_tokens is not None:
+            n = min(n, forward_batch._original_num_tokens)
+        elif forward_batch.forward_mode.is_extend_without_speculative():
+            n = min(n, sum(forward_batch.extend_seq_lens_cpu))
         if not n:
             return hidden
-        requests = min(info.req_lens.numel(), fb.req_pool_indices.numel(), n)
-        if fb._original_batch_size is not None:
-            requests = min(requests, fb._original_batch_size)
-        req_ids = fb.req_pool_indices[:requests]
+        requests = min(info.req_lens.numel(), forward_batch.req_pool_indices.numel(), n)
+        if forward_batch._original_batch_size is not None:
+            requests = min(requests, forward_batch._original_batch_size)
+        req_ids = forward_batch.req_pool_indices[:requests]
         cols = info.column_starts[:requests]
-        if fb.forward_mode.is_decode():
+        if forward_batch.forward_mode.is_decode():
             n = requests
         out = hidden.new_empty((n, 2048))
-        if fb.forward_mode.is_decode():
+        if forward_batch.forward_mode.is_decode():
             welm_oe_hash_lookup_npu(
                 ids[:n],
                 info.token_table,
@@ -1576,10 +1575,10 @@ class WelmModel(nn.Module):
                 ids[:n],
                 info.token_table,
                 req_ids,
-                fb.extend_start_loc[:requests],
+                forward_batch.extend_start_loc[:requests],
                 info.req_lens[:requests],
                 cols,
-                max_req_len=max(fb.extend_seq_lens_cpu, default=0),
+                max_req_len=max(forward_batch.extend_seq_lens_cpu, default=0),
                 vocab_size=self.config.vocab_size,
                 oe_vocab_sizes=self.oe_vocab_sizes,
             )
@@ -1589,22 +1588,22 @@ class WelmModel(nn.Module):
         result = (hidden[:n] + self.oe_gate_up_proj(out)[0]) * 0.5
         return result if n == hidden.shape[0] else torch.cat((result, hidden[n:]))
 
-    def forward(self, ids, positions, fb, input_embeds=None):
+    def forward(self, ids, positions, forward_batch, input_embeds=None):
         from sglang.srt.layers.dp_attention import get_is_extend_in_batch
         from sglang.srt.runtime_context import get_forward
 
         parallel = self.parallel
-        extend = fb.forward_mode.is_extend_without_speculative()
+        extend = forward_batch.forward_mode.is_extend_without_speculative()
         group_extend = (
             get_is_extend_in_batch() if parallel.attn_dp_enabled else extend
         )
-        row_metadata = fb.welm_row_metadata
+        row_metadata = forward_batch.welm_row_metadata
         if row_metadata is None:
             raise RuntimeError(
                 "WeLM row metadata must be prepared before model forward"
             )
 
-        hidden = self.embed(ids, fb, input_embeds)
+        hidden = self.embed(ids, forward_batch, input_embeds)
         tp = parallel.attn_tp_size
         rows = hidden.shape[0]
         can_trim = row_metadata.can_trim
@@ -1618,7 +1617,7 @@ class WelmModel(nn.Module):
                 hidden = attn_tp_gather(hidden, owned=True)[:rows]
             contract = can_trim and layer.layer_id == self.first_mirror
             if contract:
-                tail = fb.extend_seq_lens.cumsum(0) - 1
+                tail = forward_batch.extend_seq_lens.cumsum(0) - 1
                 hidden = hidden[tail]
                 if previous_sharded:
                     residual = attn_tp_gather(residual, owned=True)[:rows]
@@ -1640,9 +1639,9 @@ class WelmModel(nn.Module):
             # Non-EP DP attention gathers rows in the model; EP dispatch owns
             # any cross-rank MoE communication.
             cross_dp = parallel.attn_dp_size > 1 and not self.ep
-            sharded = tp > 1 and (self.ep and mode != "local_sort" or cross_dp)
+            sharded = tp > 1 and (self.ep and mode != "allreduce" or cross_dp)
             partial = (
-                layer.self_attn(hidden, positions, fb, mirror_kv, tail)
+                layer.self_attn(hidden, positions, forward_batch, mirror_kv, tail)
                 if rows
                 else hidden
             )
@@ -1657,7 +1656,9 @@ class WelmModel(nn.Module):
                     ]
             else:
                 if tp > 1 and rows:
-                    partial = attn_tp_all_reduce(partial, fb, may_quantize=False)
+                    partial = attn_tp_all_reduce(
+                        partial, forward_batch, may_quantize=False
+                    )
                 if previous_sharded and rows:
                     residual = attn_tp_gather(residual, owned=True)[:rows]
             hidden, residual = layer.prepare_moe(partial, residual)
@@ -1699,7 +1700,7 @@ class WelmModel(nn.Module):
             if residual is None:
                 hidden = self.norm(hidden)[0]
             elif (
-                fb.forward_mode.is_decode()
+                forward_batch.forward_mode.is_decode()
                 and hidden.shape[1] == 2048
                 and residual.dtype == torch.float32
             ):

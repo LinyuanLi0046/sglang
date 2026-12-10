@@ -461,7 +461,7 @@ def pre_permute_ascend_ops_to_ascend(
     mode = dispatch_output.exec_mode
     if mode == "alltoallv":
         return _pre_permute_alltoallv(dispatch_output, runner_config, running_state)
-    if mode in ("allgather", "local_sort"):
+    if mode in ("allgather", "allreduce"):
         return _pre_permute_allgather(dispatch_output, runner_config, running_state)
     if mode == "fused_op":
         from sglang.srt.layers.moe.token_dispatcher.ascend_ops import _MegaMoEState
@@ -565,7 +565,7 @@ def _pre_permute_allgather(
     first_expert = runner_config.moe_ep_rank * num_local_experts
     last_expert = first_expert + num_local_experts
     topk_weights = dispatch_output.topk_weights
-    if dispatch_output.exec_mode == "local_sort":
+    if dispatch_output.exec_mode == "allreduce":
         # InitRouting's row_idx_type=0 leaves -1 for routes off this rank.
         # The regbase unpermute skips them independently of their probabilities.
         if dispatch_output.quant_mode != -1:

@@ -1114,8 +1114,8 @@ class ExecMoe(msgspec.Struct):
             "On models supporting MegaMoE, either phase can select fused_op. "
             "WeLM accepts prefill=alltoallv (default) or allgather (required "
             "with attention DP). Its decode and mirror fields each accept "
-            "low_latency or local_sort, defaulting to low_latency for decode "
-            "and local_sort for the prefill Mirror suffix."
+            "low_latency or allreduce, defaulting to low_latency for decode "
+            "and allreduce for the prefill Mirror suffix."
         ),
     ] = None
     elastic_ep_backend: A[

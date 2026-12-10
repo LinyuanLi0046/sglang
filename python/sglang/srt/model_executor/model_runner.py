@@ -157,7 +157,7 @@ from sglang.srt.model_executor.cuda_graph_config import (
 from sglang.srt.model_executor.forward_batch_info import (
     ForwardBatch,
     PPProxyTensors,
-    prepare_welm_dummy_row_metadata,
+    prepare_welm_row_metadata,
     resolve_moe_skips_dp_pad_rows,
 )
 from sglang.srt.model_executor.forward_context import (
@@ -2018,7 +2018,7 @@ class ModelRunner:
         forward_batch.attn_tp_sequence_sharded = self.attn_tp_sequence_sharded(
             forward_batch._forward_num_tokens()
         )
-        prepare_welm_dummy_row_metadata(forward_batch, self)
+        prepare_welm_row_metadata(forward_batch, self)
         return forward_batch
 
     def attn_tp_sequence_sharded(self, num_tokens: int) -> bool:
@@ -2041,6 +2041,7 @@ class ModelRunner:
             forward_batch.prepare_mlp_sync_batch(self)
         else:
             forward_batch.prepare_attn_tp_scatter_input(self)
+        prepare_welm_row_metadata(forward_batch, self)
         if self.lora_manager is not None and self.lora_manager.attn_dp_enabled:
             self.lora_manager.prepare_lora_batch(forward_batch)
 

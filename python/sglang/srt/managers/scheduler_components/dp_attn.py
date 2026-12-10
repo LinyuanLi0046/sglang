@@ -182,8 +182,8 @@ class MLPSyncBatchInfo:
     last_step_id: int = 0
     # This rank's interpreter is due a full collection (see DPFullGCVote).
     full_gc_vote: bool = False
-    # WeLM only: positive request count means TRIM; zero means KEEP. Other
-    # models leave this None and retain the original sync payload width.
+    # WeLM only: positive request count means TRIM; zero means KEEP.
+    # None disables Mirror handling and is serialized as zero in the sync column.
     mirror_num_requests: Optional[int] = None
 
     # some gathered elements
@@ -203,52 +203,55 @@ class MLPSyncBatchInfo:
     def _get_local_tensor(self, device, dtype=torch.int64) -> torch.Tensor:
         from sglang.srt.elastic_ep.elastic_ep import departure_pending
 
-        values = [
-            self.num_tokens,
-            self.num_tokens_for_logprob,
-            int(self.can_run_decode_cuda_graph),
-            int(self.is_extend_in_batch),
-            int(self.local_can_run_tbo),
-            self.local_forward_mode,
-            int(self.can_run_prefill_cuda_graph),
-            self.prefill_cuda_graph_max_prefix_len,
-            int(self.can_run_draft_cuda_graph),
-            int(self.is_health_check),
-            self.attention_pairs,
-            int(self.is_shutting_down),
-            self.drain_state,
-            self.last_step_id,
-            int(self.full_gc_vote),
-        ]
-        if self.mirror_num_requests is not None:
-            values.append(self.mirror_num_requests)
-        # Read as the last column; new fields go before it.
-        values.append(int(departure_pending()))
-        return torch.tensor(values, device=device, dtype=dtype)
+        return torch.tensor(
+            [
+                self.num_tokens,
+                self.num_tokens_for_logprob,
+                int(self.can_run_decode_cuda_graph),
+                int(self.is_extend_in_batch),
+                int(self.local_can_run_tbo),
+                self.local_forward_mode,
+                int(self.can_run_prefill_cuda_graph),
+                self.prefill_cuda_graph_max_prefix_len,
+                int(self.can_run_draft_cuda_graph),
+                int(self.is_health_check),
+                self.attention_pairs,
+                int(self.is_shutting_down),
+                self.drain_state,
+                self.last_step_id,
+                int(self.full_gc_vote),
+                0 if self.mirror_num_requests is None else self.mirror_num_requests,
+                # Read as the last column; new fields go before it.
+                int(departure_pending()),
+            ],
+            device=device,
+            dtype=dtype,
+        )
 
     def _get_fallback_tensor(self, device, dtype=torch.int64) -> torch.Tensor:
-        values = [
-            0,  # num_tokens
-            0,  # num_tokens_for_logprob
-            1,  # can_run_decode_cuda_graph
-            0,  # is_extend_in_batch
-            1,  # local_can_run_tbo
-            ForwardMode.IDLE.value,  # local_forward_mode
-            0,  # can_run_prefill_cuda_graph
-            0,  # prefill_cuda_graph_max_prefix_len
-            1,  # can_run_draft_cuda_graph
-            0,  # is_health_check
-            0,  # attention_pairs
-            0,  # is_shutting_down
-            DRAIN_STATE_NO_LISTENER,  # drain_state
-            0,  # last_step_id
-            0,  # full_gc_vote
-        ]
-        if self.mirror_num_requests is not None:
-            values.append(0)  # mirror_num_requests: an absent slot KEEPs.
-        # departure_pending: an absent slot cannot post an mlp_sync.
-        values.append(0)
-        return torch.tensor(values, device=device, dtype=dtype)
+        return torch.tensor(
+            [
+                0,  # num_tokens
+                0,  # num_tokens_for_logprob
+                1,  # can_run_decode_cuda_graph
+                0,  # is_extend_in_batch
+                1,  # local_can_run_tbo
+                ForwardMode.IDLE.value,  # local_forward_mode
+                0,  # can_run_prefill_cuda_graph
+                0,  # prefill_cuda_graph_max_prefix_len
+                1,  # can_run_draft_cuda_graph
+                0,  # is_health_check
+                0,  # attention_pairs
+                0,  # is_shutting_down
+                DRAIN_STATE_NO_LISTENER,  # drain_state
+                0,  # last_step_id
+                0,  # full_gc_vote
+                0,  # mirror_num_requests: an absent slot KEEPs.
+                0,  # departure_pending: an absent slot cannot post an mlp_sync.
+            ],
+            device=device,
+            dtype=dtype,
+        )
 
     def finalize_local(self):
         """Populate gather-derived metadata from the sole attention-DP rank."""
@@ -394,74 +397,6 @@ def _local_mirror_num_requests(
     return 0
 
 
-def _prepare_welm_row_metadata(
-    batch: ScheduleBatch,
-    mlp_sync_info: MLPSyncBatchInfo,
-    model_runner: ModelRunner,
-    require_mlp_tp_gather: bool,
-) -> None:
-    """Resolve all WeLM row geometry from the existing MLP sync."""
-    model = getattr(model_runner.model, "model", None)
-    if not hasattr(model, "has_mirror_tail"):
-        batch.welm_row_metadata = None
-        return
-
-    mirror_num_requests = mlp_sync_info.global_mirror_num_requests
-    if not require_mlp_tp_gather:
-        mirror_num_requests = (
-            None
-            if mlp_sync_info.mirror_num_requests is None
-            else [mlp_sync_info.mirror_num_requests]
-        )
-
-    from sglang.srt.model_executor.forward_batch_info import (
-        build_welm_layer_row_metadata,
-        resolve_mlp_sync_padding,
-    )
-    from sglang.srt.speculative.spec_info import spec_scale_global_num_tokens
-
-    # Match ForwardBatch.init_mlp_sync_metadata: local-only gather layouts must
-    # use the counts published on the batch, not the wider gathered payload.
-    normal_num_tokens = batch.global_num_tokens
-    if batch.spec_info is not None and not batch.dp_spec_prefill_coordination_applied:
-        normal_num_tokens, _ = spec_scale_global_num_tokens(
-            batch.spec_info,
-            normal_num_tokens,
-            batch.global_num_tokens_for_logprob,
-        )
-    (
-        normal_padded_rows,
-        dp_padding_mode,
-        buffer_len,
-        materializes_dummy_extend,
-    ) = resolve_mlp_sync_padding(
-        global_num_tokens=normal_num_tokens,
-        is_extend_in_batch=mlp_sync_info.is_extend_in_batch,
-        can_run_dp_prefill_cuda_graph=mlp_sync_info.can_run_prefill_cuda_graph,
-        dp_spec_prefill_coordination_applied=batch.dp_spec_prefill_coordination_applied,
-        model_runner=model_runner,
-    )
-    if mirror_num_requests is None:
-        mirror_trim = [False] * len(normal_padded_rows)
-        mirror_full_rows = normal_padded_rows
-    else:
-        mirror_trim = [num_requests > 0 for num_requests in mirror_num_requests]
-        mirror_full_rows = [
-            num_requests if trim else normal_padded_rows[dp_rank]
-            for dp_rank, (num_requests, trim) in enumerate(
-                zip(mirror_num_requests, mirror_trim, strict=True)
-            )
-        ]
-    batch.welm_row_metadata = build_welm_layer_row_metadata(
-        normal_padded_rows,
-        mirror_full_rows=mirror_full_rows,
-        mirror_trim=mirror_trim,
-        dp_padding_mode=dp_padding_mode,
-        global_dp_buffer_len=buffer_len,
-        materializes_dummy_extend=materializes_dummy_extend,
-    )
-
-
 def _update_gather_batch(
     batch: ScheduleBatch,
     mlp_sync_info: MLPSyncBatchInfo,
@@ -472,11 +407,17 @@ def _update_gather_batch(
     if not require_mlp_tp_gather:
         batch.global_num_tokens = [mlp_sync_info.num_tokens]
         batch.global_num_tokens_for_logprob = [mlp_sync_info.num_tokens_for_logprob]
+        batch.welm_mirror_num_requests = (
+            None
+            if mlp_sync_info.mirror_num_requests is None
+            else [mlp_sync_info.mirror_num_requests]
+        )
     else:
         batch.global_num_tokens = mlp_sync_info.global_num_tokens
         batch.global_num_tokens_for_logprob = (
             mlp_sync_info.global_num_tokens_for_logprob
         )
+        batch.welm_mirror_num_requests = mlp_sync_info.global_mirror_num_requests
     # Reuse the same all-gather result for a draft model whose A2A backend
     # requires a different local/full token-count representation.
     if draft_require_mlp_tp_gather is not None:
@@ -973,9 +914,6 @@ def prepare_mlp_sync_batch_raw(
             require_mlp_tp_gather,
             draft_require_mlp_tp_gather,
             skip_global_metadata=not metadata_ready,
-        )
-        _prepare_welm_row_metadata(
-            batch_to_gather, mlp_sync_info, model_runner, require_mlp_tp_gather
         )
 
     # Set on `local_batch`, not `batch_to_gather`: for PREBUILT batches the

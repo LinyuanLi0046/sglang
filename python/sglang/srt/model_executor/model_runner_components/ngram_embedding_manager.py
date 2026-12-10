@@ -91,9 +91,7 @@ class NgramEmbeddingManager:
             if _is_npu:
                 architectures = getattr(model_config.hf_config, "architectures", None)
                 if "WeLMV4MoeForCausalLM" in (architectures or ()):
-                    from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
-
-                    use_welm_token_table_kernels = is_npu_arch35()
+                    use_welm_token_table_kernels = True
                 else:
                     use_ngram_embedding = any(
                         isinstance(module, NgramEmbedding) for module in model.modules()
@@ -246,10 +244,7 @@ class NgramEmbeddingManager:
                 request_lengths.append(len(tokens))
             dtype = self.table.dtype
             device = self.table.device
-            stage_tensor = (
-                async_h2d if self.use_welm_token_table_kernels else torch.tensor
-            )
-            tokens_tensor = stage_tensor(all_tokens, dtype=dtype, device=device)
+            tokens_tensor = async_h2d(all_tokens, dtype=dtype, device=device)
             if self.use_welm_token_table_kernels:
                 from sglang.kernels.welm_kernels_npu.token_table import (
                     welmv4_token_table_ragged_update_npu,
@@ -276,10 +271,10 @@ class NgramEmbeddingManager:
                     ne_token_table=self.table,
                     tokens=tokens_tensor,
                     row_indices=batch.req_pool_indices,
-                    column_starts=torch.tensor(
+                    column_starts=async_h2d(
                         column_starts, dtype=torch.int32, device=device
                     ),
-                    req_lens=torch.tensor(
+                    req_lens=async_h2d(
                         request_lengths, dtype=torch.int32, device=device
                     ),
                 )
@@ -290,7 +285,7 @@ class NgramEmbeddingManager:
             if chunked_req is not None:
                 skip_token_table_update = [req is chunked_req for req in batch.reqs]
                 batch.ne_skip_token_table_update = (
-                    stage_tensor(
+                    async_h2d(
                         skip_token_table_update, dtype=torch.bool, device=device
                     )
                     if any(skip_token_table_update)

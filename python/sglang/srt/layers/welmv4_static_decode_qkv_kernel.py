@@ -18,15 +18,15 @@ Framework admission and cache binding belong to the caller.
 
 The 16-row tile and NK L0B layout follow the standalone candidate. Any
 positive M is specialized, including B*D Verify inputs and a partial last
-tile. L0 uses the fixed tile shape for both MMAD and FIXPIPE, following
-the legacy TP4 kernel. These extensions require device validation.
+tile. The live L0 layout is shared by MMAD and FIXPIPE, as in the dynamic
+DSL 0.8 kernel. These extensions require device validation.
 The FP32 accumulation, BF16 rounding boundaries and register epilogues follow
 the standalone candidate. Compile and load programs before graph capture;
 launches mutate caller-owned output and token-major cache tensors in place.
 """
 
 import cannbotdsl
-from cannbotdsl import MemLoc, Tensor, TensorSpec, dtypes
+from cannbotdsl import MemLoc, Tensor, TensorSpec, dtypes, make_layout
 from cannbotdsl.lang import jit, kernel, vf
 from cannbotdsl.lang import range as dsl_range
 from cannbotdsl.lang.constexpr import const_expr
@@ -423,18 +423,18 @@ class FusedQkvProjNormRopeCacheTP1Kernel:
 
         # Format defaults are NZ for L1/L0 and ND for UB. W remains [N,K]
         # in GM, L1 and L0B, following the validated BF16 MatMul layout.
-        l1_a = RingBuffer(MemLoc.L1, shape=(pair_m, K_L1), dtype=BF16, depth=2)
-        l1_b = RingBuffer(MemLoc.L1, shape=(BASE_N, K_L1), dtype=BF16, depth=2)
-        l0a = RingBuffer(MemLoc.L0A, shape=(pair_m, BASE_K), dtype=BF16, depth=2)
-        l0b = RingBuffer(MemLoc.L0B, shape=(BASE_N, BASE_K), dtype=BF16, depth=2)
-        l0c = RingBuffer(MemLoc.L0C, shape=(pair_m, BASE_N), dtype=F32, depth=1)
+        l1_a = RingBuffer(MemLoc.L1, BF16, make_layout((pair_m, K_L1)), depth=2)
+        l1_b = RingBuffer(MemLoc.L1, BF16, make_layout((BASE_N, K_L1)), depth=2)
+        l0a = RingBuffer(MemLoc.L0A, BF16, make_layout((pair_m, BASE_K)), depth=2)
+        l0b = RingBuffer(MemLoc.L0B, BF16, make_layout((BASE_N, BASE_K)), depth=2)
+        l0c = RingBuffer(MemLoc.L0C, F32, make_layout((pair_m, BASE_N)), depth=1)
         # AIV0 handles all rows. The extra row and gamma slack preserve
         # the TP4 epilogue's masked +32 vector loads.
-        cv_ub = RingBuffer(MemLoc.UB, shape=(pair_m + 1, BASE_N), dtype=F32, depth=1)
-        out_ch = RingBuffer(MemLoc.UB, shape=(pair_m, HEAD_DIM), dtype=BF16, depth=1)
-        cs_ch = RingBuffer(MemLoc.UB, shape=(pair_m + 1, ROPE_DIM), dtype=F32, depth=1)
+        cv_ub = RingBuffer(MemLoc.UB, F32, make_layout((pair_m + 1, BASE_N)), depth=1)
+        out_ch = RingBuffer(MemLoc.UB, BF16, make_layout((pair_m, HEAD_DIM)), depth=1)
+        cs_ch = RingBuffer(MemLoc.UB, F32, make_layout((pair_m + 1, ROPE_DIM)), depth=1)
         gamma_ch = RingBuffer(
-            MemLoc.UB, shape=(1, HEAD_DIM + HALF_ROPE_DIM), dtype=BF16, depth=1
+            MemLoc.UB, BF16, make_layout((1, HEAD_DIM + HALF_ROPE_DIM)), depth=1
         )
         if const_expr(self.mirror_consumer):
             # These buffers are AIV-local. Do not reuse the FIXPIPE destination:
@@ -443,21 +443,21 @@ class FusedQkvProjNormRopeCacheTP1Kernel:
             # cross the last row and are masked out. Keep explicit UB slack,
             # just as cv_ub does, while copying only cur_tokens rows from GM.
             mirror_raw_ch = RingBuffer(
-                MemLoc.UB, shape=(pair_m + 1, HEAD_DIM), dtype=BF16, depth=1
+                MemLoc.UB, BF16, make_layout((pair_m + 1, HEAD_DIM)), depth=1
             )
             mirror_out_ch = RingBuffer(
-                MemLoc.UB, shape=(pair_m, HEAD_DIM), dtype=BF16, depth=1
+                MemLoc.UB, BF16, make_layout((pair_m, HEAD_DIM)), depth=1
             )
             mirror_cs_ch = RingBuffer(
-                MemLoc.UB, shape=(pair_m + 1, ROPE_DIM), dtype=F32, depth=1
+                MemLoc.UB, F32, make_layout((pair_m + 1, ROPE_DIM)), depth=1
             )
             mirror_gamma_ch = RingBuffer(
-                MemLoc.UB, shape=(1, HEAD_DIM + HALF_ROPE_DIM), dtype=BF16, depth=1
+                MemLoc.UB, BF16, make_layout((1, HEAD_DIM + HALF_ROPE_DIM)), depth=1
             )
 
         for item in range(block_idx, m_tiles * n_units, block_num):
-            # Keep L0 on its fixed extent. Verify can end in a partial tile;
-            # only valid rows are consumed by the epilogue and stored to GM.
+            # Keep full tiles on the original static extent. Verify can end
+            # in a partial tile; every consumer uses that same live layout.
             if const_expr(self.fixed_m <= MAX_TILE_M):
                 pair = 0
                 u = item
@@ -472,48 +472,54 @@ class FusedQkvProjNormRopeCacheTP1Kernel:
                 if cur_tokens > self.tile_m:
                     cur_tokens = self.tile_m
 
-            l0c_acc = l0c.head_next()
+            l0c_acc = l0c.next_write().reinterpret(
+                F32, make_layout((cur_tokens, BASE_N))
+            )
             for k_l1 in range(K_L1_TILES):
                 a_tile = tile_slice(gm_hidden, (pair_m, K_L1), (pair, k_l1))
                 b_tile = tile_slice(gm_weight, (BASE_N, K_L1), (u, k_l1))
+                l1_a_write = l1_a.next_write()[:cur_tokens, :K_L1]
                 mem_copy(
-                    l1_a.head_next(),
+                    l1_a_write,
                     a_tile,
                     options=copy_options(l2_cache_ctl=1),
                 )
                 mem_copy(
-                    l1_b.head_next(), b_tile, options=copy_options(l2_cache_ctl=1)
+                    l1_b.next_write(), b_tile, options=copy_options(l2_cache_ctl=1)
                 )
-                l1_a_slot = l1_a.tail_next()
-                l1_b_slot = l1_b.tail_next()
+                l1_a_slot = l1_a_write
+                l1_b_slot = l1_b.next_read()
                 for k_l0 in range(K_L0_PER_L1):
+                    l0a_write = l0a.next_write().reinterpret(
+                        BF16, make_layout((cur_tokens, BASE_K))
+                    )
                     mem_copy(
-                        l0a.head_next(),
+                        l0a_write,
                         tile_slice(l1_a_slot, (pair_m, BASE_K), (0, k_l0)),
                     )
                     l0b_source = tile_slice(l1_b_slot, (BASE_N, BASE_K), (0, k_l0))
-                    mem_copy(l0b.head_next(), l0b_source)
-                    l0a_slot = l0a.tail_next()
-                    l0b_slot = l0b.tail_next()
+                    mem_copy(l0b.next_write(), l0b_source)
+                    l0a_slot = l0a_write
+                    l0b_slot = l0b.next_read()
                     gk = k_l1 * K_L0_PER_L1 + k_l0
-                    matmul(l0c_acc, l0a_slot, l0b_slot, init=(gk == 0))
+                    l0c_acc = matmul(l0c_acc, l0a_slot, l0b_slot, init=(gk == 0))
 
-            # Single-destination FIXPIPE defaults to AIV0. Keep the same fixed
-            # M extent as MMAD; the epilogue consumes only cur_tokens rows.
-            # Do not use TP4's split_axis=0 here: AIV1 handles mirror K/V.
-            cv_w = cv_ub.head_next()
+            # 0.8 names AIV0 explicitly. No old split_axis/actual keywords
+            # or split-M padding/partition semantics are invoked.
+            cv_w = cv_ub.next_write()
             mem_copy(
-                tile_slice(cv_w, (pair_m, BASE_N), (0, 0)),
-                l0c.tail_next(),
+                cv_w[:cur_tokens, None],
+                l0c_acc,
+                options=copy_options(dst_subblock=0),
             )
 
             if sub == 0:
-                gamma_w = gamma_ch.head_next()
+                gamma_w = gamma_ch.next_write()
                 mem_copy(
                     tile_slice(gamma_w, (1, HEAD_DIM), (0, 0)),
                     tile_slice(gm_gamma, (1, HEAD_DIM), (0, 0)),
                 )
-                cs_w = cs_ch.head_next()
+                cs_w = cs_ch.next_write()
                 for r in range(cur_tokens):
                     pos = gm_positions[row0 + r]
                     mem_copy(
@@ -521,13 +527,13 @@ class FusedQkvProjNormRopeCacheTP1Kernel:
                         tile_slice(gm_cos_sin, (1, ROPE_DIM), (pos, 0)),
                     )
 
-                cv_r = cv_ub.tail_next()
-                cs_r = cs_ch.tail_next()
-                out_w = out_ch.head_next()
+                cv_r = cv_ub.next_read()
+                cs_r = cs_ch.next_read()
+                out_w = out_ch.next_write()
                 if u < self.q_heads:
                     self._rope_q(cv_r, out_w, cs_r, cur_tokens)
                     dst = tile_slice(gm_q, (pair_m, HEAD_DIM), (pair, u))
-                    mem_copy(dst, out_ch.tail_next()[:cur_tokens, None])
+                    mem_copy(dst, out_ch.next_read()[:cur_tokens, None])
                 else:
                     if const_expr(not self.q_only and not self.mirror_consumer):
                         if u < self.unit_v:
@@ -535,7 +541,7 @@ class FusedQkvProjNormRopeCacheTP1Kernel:
                             self._norm_rope_k(
                                 cv_r, out_w, cs_r, gamma_w, cur_tokens, AVG, epsilon
                             )
-                            out_r = out_ch.tail_next()[:cur_tokens, None]
+                            out_r = out_ch.next_read()[:cur_tokens, None]
                             dst = tile_slice(gm_k, (pair_m, HEAD_DIM), (pair, h))
                             mem_copy(dst, out_r)
                             for r in range(cur_tokens):
@@ -552,7 +558,7 @@ class FusedQkvProjNormRopeCacheTP1Kernel:
                         elif u < self.unit_mk:
                             h = u - self.unit_v
                             self._cast_rows(cv_r, out_w, cur_tokens)
-                            out_r = out_ch.tail_next()[:cur_tokens, None]
+                            out_r = out_ch.next_read()[:cur_tokens, None]
                             dst = tile_slice(gm_v, (pair_m, HEAD_DIM), (pair, h))
                             mem_copy(dst, out_r)
                             for r in range(cur_tokens):
@@ -568,7 +574,7 @@ class FusedQkvProjNormRopeCacheTP1Kernel:
                             if const_expr(self.has_mirror):
                                 # Mirror K/V is raw projection output, not Norm/RoPE.
                                 self._cast_rows(cv_r, out_w, cur_tokens)
-                                out_r = out_ch.tail_next()[:cur_tokens, None]
+                                out_r = out_ch.next_read()[:cur_tokens, None]
                                 if u < self.unit_mv:
                                     mem_copy(
                                         tile_slice(
@@ -594,34 +600,34 @@ class FusedQkvProjNormRopeCacheTP1Kernel:
                 # never participate in MMAD. u repeats once per M tile.
                 if sub == 1:
                     if u < self.kv_heads:
-                        gamma_w = mirror_gamma_ch.head_next()
+                        gamma_w = mirror_gamma_ch.next_write()
                         mem_copy(
                             tile_slice(gamma_w, (1, HEAD_DIM), (0, 0)),
                             tile_slice(gm_gamma, (1, HEAD_DIM), (0, 0)),
                         )
-                        cs_w = mirror_cs_ch.head_next()
+                        cs_w = mirror_cs_ch.next_write()
                         for r in range(cur_tokens):
                             pos = gm_positions[row0 + r]
                             mem_copy(
                                 tile_slice(cs_w, (1, ROPE_DIM), (r, 0)),
                                 tile_slice(gm_cos_sin, (1, ROPE_DIM), (pos, 0)),
                             )
-                        raw_w = mirror_raw_ch.head_next()
+                        raw_w = mirror_raw_ch.next_write()
                         mem_copy(
                             raw_w[:cur_tokens, None],
                             tile_slice(gm_mk, (pair_m, HEAD_DIM), (pair, u)),
                         )
-                        out_w = mirror_out_ch.head_next()
+                        out_w = mirror_out_ch.next_write()
                         self._norm_rope_k(
-                            mirror_raw_ch.tail_next(),
+                            mirror_raw_ch.next_read(),
                             out_w,
-                            mirror_cs_ch.tail_next(),
-                            mirror_gamma_ch.tail_next(),
+                            mirror_cs_ch.next_read(),
+                            mirror_gamma_ch.next_read(),
                             cur_tokens,
                             AVG,
                             epsilon,
                         )
-                        out_r = mirror_out_ch.tail_next()[:cur_tokens, None]
+                        out_r = mirror_out_ch.next_read()[:cur_tokens, None]
                         mem_copy(
                             tile_slice(gm_k, (pair_m, HEAD_DIM), (pair, u)), out_r
                         )
@@ -632,12 +638,12 @@ class FusedQkvProjNormRopeCacheTP1Kernel:
                                     tile_slice(gm_k_cache, (1, HEAD_DIM), (slot, u)),
                                     tile_slice(out_r, (1, HEAD_DIM), (r, 0)),
                                 )
-                        raw_w = mirror_raw_ch.head_next()
+                        raw_w = mirror_raw_ch.next_write()
                         mem_copy(
                             raw_w[:cur_tokens, None],
                             tile_slice(gm_mv, (pair_m, HEAD_DIM), (pair, u)),
                         )
-                        raw_r = mirror_raw_ch.tail_next()[:cur_tokens, None]
+                        raw_r = mirror_raw_ch.next_read()[:cur_tokens, None]
                         mem_copy(
                             tile_slice(gm_v, (pair_m, HEAD_DIM), (pair, u)), raw_r
                         )

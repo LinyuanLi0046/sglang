@@ -145,7 +145,6 @@ class AscendOpsConfig:
 
     PREFILL_CHOICES = ("allgather", "alltoallv", "fused_op")
     DECODE_CHOICES = ("low_latency", "fused_op", "allreduce", "allgather")
-    WELM_TRANSPORTS = ("allreduce", "low_latency", "allgather")
 
     prefill: str = "alltoallv"
     decode: str = "low_latency"

@@ -830,13 +830,6 @@ class WelmModel(nn.Module):
             self.mirror_mode = ops.mirror or (
                 "allgather" if parallel.attn_dp_enabled else "allreduce"
             )
-            if (
-                self.decode_mode not in ops.WELM_TRANSPORTS
-                or self.mirror_mode not in ops.WELM_TRANSPORTS
-            ):
-                raise ValueError(
-                    f"WeLM decode and mirror must be one of {ops.WELM_TRANSPORTS}"
-                )
             if parallel.attn_dp_enabled:
                 if self.mirror_mode != "allgather":
                     raise ValueError(

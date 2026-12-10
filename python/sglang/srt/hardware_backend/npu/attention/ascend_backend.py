@@ -179,18 +179,10 @@ class ForwardMetadata:
     prefix_token_indices: Optional[torch.Tensor] = None
     flatten_prefix_block_tables: Optional[torch.Tensor] = None
 
-
-@dataclass
-class WelmFlashMetadata:
-    block_tables: torch.Tensor
-    block_tables_swa: torch.Tensor | None
-    full_out_cache_loc_int64: torch.Tensor
-    swa_out_cache_loc: torch.Tensor | None
-    welm_flash_seqused_q: torch.Tensor
-    welm_flash_seqused_kv: torch.Tensor
-    cu_q: torch.Tensor
-    scatter_full: torch.Tensor
-    scatter_swa: torch.Tensor | None
+    # Native Flash write targets, row geometry, and per-layer schedules.
+    full_out_cache_loc_int64: Optional[torch.Tensor] = None
+    scatter_full: Optional[torch.Tensor] = None
+    scatter_swa: Optional[torch.Tensor] = None
     max_q: int = 1
     real_tokens: int = 0
     segment_tile_starts: Optional[torch.Tensor] = None
@@ -384,14 +376,16 @@ def _cp_allgather_and_save_kv_npu(
 
 
 class AscendAttnBackend(AttentionBackend):
-    use_welm_flash = False
-
     def __init__(self, model_runner: ModelRunner, speculative_step_id: int = 0):
         super().__init__()
         self.forward_metadata = None
         self.device = model_runner.device
         self.is_draft_worker = model_runner.is_draft_worker
         self.speculative_step_id = speculative_step_id
+        self.use_flash_attn = False
+        self.speculative_step_offset_npu = torch.tensor(
+            speculative_step_id + 1, device="npu"
+        )
         if "WeLMV4MoeForCausalLM" in (
             getattr(model_runner.model_config.hf_config, "architectures", None) or ()
         ):
@@ -405,13 +399,13 @@ class AscendAttnBackend(AttentionBackend):
             )
             from sglang.srt.layers.radix_attention import RadixAttention
 
-            self.use_welm_flash = True
+            self.use_flash_attn = True
             # Native Flash reads the device lengths on every graph replay.
             self.needs_cpu_seq_lens = False
-            self.welm_flash_attn = flash_attn
-            self.welm_flash_attn_metadata = flash_attn_metadata
-            self._prepare_welm_decode_metadata = prepare_welm_decode_metadata
-            self.welm_graph_geometries = sorted(
+            self.flash_attn = flash_attn
+            self.flash_attn_metadata = flash_attn_metadata
+            self._prepare_flash_attn_decode_metadata = prepare_welm_decode_metadata
+            self.flash_attn_graph_geometries = sorted(
                 {
                     (
                         False,
@@ -424,10 +418,6 @@ class AscendAttnBackend(AttentionBackend):
                     if isinstance(module, RadixAttention)
                 }
             )
-        else:
-            self.speculative_step_offset_npu = torch.tensor(
-                speculative_step_id + 1, device="npu"
-            )
         self.page_size = model_runner.page_size
         self.model_dtype = model_runner.model_config.dtype
         self.kv_cache_dtype = model_runner.kv_cache_dtype
@@ -438,7 +428,7 @@ class AscendAttnBackend(AttentionBackend):
         self.use_quant_flash_attn = (
             modelslim_cache_layout is not None
             and modelslim_cache_layout.layout == "gqa_mxfp8"
-            and not self.use_welm_flash
+            and not self.use_flash_attn
         )
         if self.use_quant_flash_attn:
             from sgl_kernel_npu.operators.attention import (
@@ -601,8 +591,8 @@ class AscendAttnBackend(AttentionBackend):
                     int(self.speculative_num_draft_tokens), is_draft_worker=True
                 )
             )
-        if self.use_welm_flash:
-            self.welm_flash_mask = torch.ones(
+        if self.use_flash_attn:
+            self.flash_attn_mask = torch.ones(
                 (2048, 2048), dtype=torch.int8, device=self.device
             ).triu_(1)
         else:
@@ -629,7 +619,7 @@ class AscendAttnBackend(AttentionBackend):
         )
 
         if (
-            not self.use_welm_flash
+            not self.use_flash_attn
             and not envs.SGLANG_NPU_ATTN_BACKEND_NEEDS_CPU_SEQ_LENS.get()
         ):
             # FIA host IntArrays consume the CPU mirror; keep it on instead of
@@ -740,8 +730,8 @@ class AscendAttnBackend(AttentionBackend):
         forward_batch: ForwardBatch,
         in_capture: bool = False,
     ):
-        if self.use_welm_flash:
-            return self._init_welm_graph_metadata(forward_batch, in_capture)
+        if self.use_flash_attn:
+            return self._init_flash_attn_graph_metadata(forward_batch, in_capture)
         bs = forward_batch.batch_size
         if in_capture:
             self._init_cuda_graph_metadata(
@@ -770,14 +760,10 @@ class AscendAttnBackend(AttentionBackend):
             max_seq_len_host=getattr(forward_batch, "max_seq_len_host", None),
         )
 
-    def init_forward_metadata_in_graph(self, forward_batch: ForwardBatch):
-        if not self.use_welm_flash:
-            super().init_forward_metadata_in_graph(forward_batch)
-
     def init_forward_metadata(self, forward_batch: ForwardBatch):
         """Init the metadata for a forward pass."""
-        if self.use_welm_flash:
-            return self._init_welm_forward_metadata(forward_batch)
+        if self.use_flash_attn:
+            return self._init_flash_attn_forward_metadata(forward_batch)
         self.forward_metadata = self._create_forward_metadata()
         dense_mla_dcp_partial = self.dense_mla_dcp_target and (
             forward_batch.forward_mode.is_decode()
@@ -1096,28 +1082,30 @@ class AscendAttnBackend(AttentionBackend):
         """Create the metadata object for one forward pass."""
         return ForwardMetadata()
 
-    def _new_welm_decode_metadata(self, bs: int, context: int) -> WelmFlashMetadata:
+    def _new_flash_attn_decode_metadata(
+        self, bs: int, context: int
+    ) -> ForwardMetadata:
         pages = (context + self.page_size - 1) // self.page_size
         table = torch.empty((bs, pages), dtype=torch.int32, device=self.device)
         slots = torch.empty(bs, dtype=torch.int64, device=self.device)
         used = torch.empty(bs, dtype=torch.int32, device=self.device)
-        return WelmFlashMetadata(
-            table,
-            torch.empty_like(table) if self.is_hybrid_swa else None,
-            slots,
-            torch.empty_like(slots) if self.is_hybrid_swa else None,
-            used,
-            torch.empty_like(used),
-            torch.arange(bs + 1, dtype=torch.int32, device=self.device),
-            torch.empty_like(used),
-            torch.empty_like(used) if self.is_hybrid_swa else None,
+        return ForwardMetadata(
+            block_tables=table,
+            block_tables_swa=torch.empty_like(table) if self.is_hybrid_swa else None,
+            full_out_cache_loc_int64=slots,
+            swa_out_cache_loc=torch.empty_like(slots) if self.is_hybrid_swa else None,
+            seqused_q=used,
+            seq_lens=torch.empty_like(used),
+            cu_seqlens_q=torch.arange(bs + 1, dtype=torch.int32, device=self.device),
+            scatter_full=torch.empty_like(used),
+            scatter_swa=torch.empty_like(used) if self.is_hybrid_swa else None,
             real_tokens=bs,
         )
 
-    def _update_welm_decode_metadata(
-        self, fb: ForwardBatch, forward_metadata: WelmFlashMetadata
+    def _update_flash_attn_decode_metadata(
+        self, fb: ForwardBatch, forward_metadata: ForwardMetadata
     ):
-        self._prepare_welm_decode_metadata(
+        self._prepare_flash_attn_decode_metadata(
             req_to_token=self.req_to_token,
             req_ids=fb.req_pool_indices,
             seq_lens=fb.seq_lens,
@@ -1128,15 +1116,17 @@ class AscendAttnBackend(AttentionBackend):
         )
         self.forward_metadata = forward_metadata
 
-    def _prepare_welm_graph_schedules(self, forward_metadata: WelmFlashMetadata):
+    def _prepare_flash_attn_graph_schedules(
+        self, forward_metadata: ForwardMetadata
+    ):
         """Refresh capture-bound schedules from the current device lengths."""
-        for geometry in self.welm_graph_geometries:
+        for geometry in self.flash_attn_graph_geometries:
             window = geometry[-1]
             args = dict(
-                cu_seqlens_q=forward_metadata.cu_q,
+                cu_seqlens_q=forward_metadata.cu_seqlens_q,
                 cu_seqlens_kv=None,
-                seqused_q=forward_metadata.welm_flash_seqused_q,
-                seqused_kv=forward_metadata.welm_flash_seqused_kv,
+                seqused_q=forward_metadata.seqused_q,
+                seqused_kv=forward_metadata.seq_lens,
                 max_seqlen_q=forward_metadata.max_q,
                 max_seqlen_kv=-1,
                 mask_mode=4 if window >= 0 else 3,
@@ -1146,37 +1136,43 @@ class AscendAttnBackend(AttentionBackend):
                 layout_kv="PA_BBND",
                 layout_out="TND",
             )
-            schedule = self.welm_flash_attn_metadata(*geometry[1:4], **args)
+            schedule = self.flash_attn_metadata(*geometry[1:4], **args)
             if geometry not in forward_metadata.schedule_buffers:
                 forward_metadata.schedule_buffers[geometry] = torch.empty_like(schedule)
             forward_metadata.schedule_buffers[geometry].copy_(schedule)
 
-    def _init_welm_graph_metadata(self, forward_batch: ForwardBatch, in_capture: bool):
+    def _init_flash_attn_graph_metadata(
+        self, forward_batch: ForwardBatch, in_capture: bool
+    ):
         if not forward_batch.forward_mode.is_decode_or_idle():
             raise NotImplementedError(
                 "WeLM Flash graph metadata currently supports target decode"
             )
         bs = forward_batch.batch_size
         if in_capture:
-            storage = self.welm_graph_storage
-            self.graph_metadata[bs] = WelmFlashMetadata(
-                storage.block_tables[:bs],
-                storage.block_tables_swa[:bs] if self.is_hybrid_swa else None,
-                storage.full_out_cache_loc_int64[:bs],
-                storage.swa_out_cache_loc[:bs] if self.is_hybrid_swa else None,
-                storage.welm_flash_seqused_q[:bs],
-                storage.welm_flash_seqused_kv[:bs],
-                storage.cu_q[: bs + 1],
-                storage.scatter_full[:bs],
-                storage.scatter_swa[:bs] if self.is_hybrid_swa else None,
+            storage = self.flash_attn_graph_storage
+            self.graph_metadata[bs] = ForwardMetadata(
+                block_tables=storage.block_tables[:bs],
+                block_tables_swa=(
+                    storage.block_tables_swa[:bs] if self.is_hybrid_swa else None
+                ),
+                full_out_cache_loc_int64=storage.full_out_cache_loc_int64[:bs],
+                swa_out_cache_loc=(
+                    storage.swa_out_cache_loc[:bs] if self.is_hybrid_swa else None
+                ),
+                seqused_q=storage.seqused_q[:bs],
+                seq_lens=storage.seq_lens[:bs],
+                cu_seqlens_q=storage.cu_seqlens_q[: bs + 1],
+                scatter_full=storage.scatter_full[:bs],
+                scatter_swa=storage.scatter_swa[:bs] if self.is_hybrid_swa else None,
                 real_tokens=bs,
                 schedule_buffers={},
             )
         forward_metadata = self.graph_metadata[bs]
-        self._update_welm_decode_metadata(forward_batch, forward_metadata)
-        self._prepare_welm_graph_schedules(forward_metadata)
+        self._update_flash_attn_decode_metadata(forward_batch, forward_metadata)
+        self._prepare_flash_attn_graph_schedules(forward_metadata)
 
-    def _init_welm_forward_metadata(self, fb: ForwardBatch):
+    def _init_flash_attn_forward_metadata(self, fb: ForwardBatch):
         bs = fb.batch_size
         context = fb.max_seq_len_host
         if context is None:
@@ -1187,8 +1183,8 @@ class AscendAttnBackend(AttentionBackend):
             )
         context = max(1, min(context, self.req_to_token.shape[1]))
         if fb.forward_mode.is_decode_or_idle():
-            self._update_welm_decode_metadata(
-                fb, self._new_welm_decode_metadata(bs, context)
+            self._update_flash_attn_decode_metadata(
+                fb, self._new_flash_attn_decode_metadata(bs, context)
             )
             return
         if fb.forward_mode not in (ForwardMode.EXTEND, ForwardMode.MIXED):
@@ -1224,16 +1220,16 @@ class AscendAttnBackend(AttentionBackend):
             num_position_tokens=fb.positions.numel(),
             ordinary_prefill=fb.spec_info is None,
         )
-        self.forward_metadata = WelmFlashMetadata(
-            full,
-            swa_pages,
-            slots,
-            swa_slots,
-            q_lens,
-            fb.seq_lens.int(),
-            cu_q,
-            slots.int(),
-            None if swa_slots is None else swa_slots.int(),
+        self.forward_metadata = ForwardMetadata(
+            block_tables=full,
+            block_tables_swa=swa_pages,
+            full_out_cache_loc_int64=slots,
+            swa_out_cache_loc=swa_slots,
+            seqused_q=q_lens,
+            seq_lens=fb.seq_lens.int(),
+            cu_seqlens_q=cu_q,
+            scatter_full=slots.int(),
+            scatter_swa=None if swa_slots is None else swa_slots.int(),
             max_q=max(fb.extend_seq_lens_cpu, default=1),
             real_tokens=real_tokens,
             segment_tile_starts=segment_tile_starts,
@@ -1308,8 +1304,8 @@ class AscendAttnBackend(AttentionBackend):
         metadata.fa_metadata.copy_(schedule)
 
     def init_cuda_graph_state(self, max_bs: int, max_num_tokens: int):
-        if self.use_welm_flash:
-            self.welm_graph_storage = self._new_welm_decode_metadata(
+        if self.use_flash_attn:
+            self.flash_attn_graph_storage = self._new_flash_attn_decode_metadata(
                 max_bs, self.req_to_token.shape[1]
             )
             return
@@ -2664,7 +2660,7 @@ class AscendAttnBackend(AttentionBackend):
             return gathered.split([self.kv_lora_rank, self.qk_rope_head_dim], dim=-1)
         return kv_cached, k_rope_cached
 
-    def _forward_welm_flash(
+    def _forward_flash_attn(
         self,
         q,
         k,
@@ -2723,18 +2719,18 @@ class AscendAttnBackend(AttentionBackend):
             if forward_metadata.mirror_q is None:
                 forward_metadata.mirror_q = (
                     torch.arange(
-                        forward_metadata.welm_flash_seqused_q.numel() + 1,
+                        forward_metadata.seqused_q.numel() + 1,
                         dtype=torch.int32,
                         device=q.device,
                     ),
-                    (forward_metadata.welm_flash_seqused_kv > 0).int(),
+                    (forward_metadata.seq_lens > 0).int(),
                 )
             cu_q, used_q = forward_metadata.mirror_q
             max_q, rows = 1, used_q.numel()
         else:
             cu_q, used_q = (
-                forward_metadata.cu_q,
-                forward_metadata.welm_flash_seqused_q,
+                forward_metadata.cu_seqlens_q,
+                forward_metadata.seqused_q,
             )
             max_q, rows = forward_metadata.max_q, forward_metadata.real_tokens
         if not rows:
@@ -2744,7 +2740,7 @@ class AscendAttnBackend(AttentionBackend):
             cu_seqlens_q=cu_q,
             cu_seqlens_kv=None,
             seqused_q=used_q,
-            seqused_kv=forward_metadata.welm_flash_seqused_kv,
+            seqused_kv=forward_metadata.seq_lens,
             max_seqlen_q=max_q,
             max_seqlen_kv=-1,
             mask_mode=4 if window >= 0 else 3,
@@ -2765,11 +2761,11 @@ class AscendAttnBackend(AttentionBackend):
             schedule = forward_metadata.schedule_buffers[geom]
         else:
             if geom not in forward_metadata.schedules:
-                forward_metadata.schedules[geom] = self.welm_flash_attn_metadata(
+                forward_metadata.schedules[geom] = self.flash_attn_metadata(
                     *geom[1:4], **args
                 )
             schedule = forward_metadata.schedules[geom]
-        output, _ = self.welm_flash_attn(
+        output, _ = self.flash_attn(
             q[:rows].reshape(rows, layer.tp_q_head_num, layer.qk_head_dim).contiguous(),
             key,
             value,
@@ -2779,7 +2775,7 @@ class AscendAttnBackend(AttentionBackend):
                 else forward_metadata.block_tables
             ),
             sinks=sinks,
-            attn_mask=self.welm_flash_mask,
+            attn_mask=self.flash_attn_mask,
             metadata=schedule,
             softmax_scale=layer.scaling,
             return_softmax_lse=False,
@@ -2809,8 +2805,8 @@ class AscendAttnBackend(AttentionBackend):
         mirror_prefill: bool = False,
         **kwargs,
     ):
-        if self.use_welm_flash:
-            return self._forward_welm_flash(
+        if self.use_flash_attn:
+            return self._forward_flash_attn(
                 q,
                 k,
                 v,
@@ -4733,8 +4729,8 @@ class AscendAttnBackend(AttentionBackend):
         mirror_prefill: bool = False,
         **kwargs,
     ):
-        if self.use_welm_flash:
-            return self._forward_welm_flash(
+        if self.use_flash_attn:
+            return self._forward_flash_attn(
                 q, k, v, layer, save_kv_cache, sinks, mirror_prefill
             )
         return_softmax_lse = kwargs.pop("return_softmax_lse", False)
@@ -5171,8 +5167,8 @@ class AscendAttnBackend(AttentionBackend):
         *,
         mirror_prefill: bool = False,
     ):
-        if self.use_welm_flash:
-            return self._forward_welm_flash(
+        if self.use_flash_attn:
+            return self._forward_flash_attn(
                 q,
                 k,
                 v,

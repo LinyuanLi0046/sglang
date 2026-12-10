@@ -401,7 +401,8 @@ def _prepare_welm_row_metadata(
     require_mlp_tp_gather: bool,
 ) -> None:
     """Resolve all WeLM row geometry from the existing MLP sync."""
-    if not hasattr(model_runner.model.model, "has_mirror_tail"):
+    model = getattr(model_runner.model, "model", None)
+    if not hasattr(model, "has_mirror_tail"):
         batch.welm_row_metadata = None
         return
 

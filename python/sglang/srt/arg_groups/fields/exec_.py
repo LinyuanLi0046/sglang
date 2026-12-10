@@ -1112,10 +1112,13 @@ class ExecMoe(msgspec.Struct):
             "model and/or speculative draft as a JSON object, "
             'for example {"prefill":"alltoallv","decode":"fused_op"}. '
             "On models supporting MegaMoE, either phase can select fused_op. "
-            "WeLM accepts prefill=alltoallv (default) or allgather (required "
-            "with attention DP). Its decode and mirror fields each accept "
-            "low_latency or allreduce, defaulting to low_latency for decode "
-            "and allreduce for the prefill Mirror suffix."
+            "WeLM EP requires TP=EP. With attention TP, prefill accepts "
+            "alltoallv (default) or allgather, mirror only accepts allreduce "
+            "(default), and decode accepts low_latency or allreduce. With "
+            "attention DP, prefill requires allgather, mirror only accepts "
+            "allgather (default), and decode accepts low_latency or allgather. "
+            "Decode defaults to low_latency in both cases. The mirror field "
+            "selects the prefill Mirror suffix."
         ),
     ] = None
     elastic_ep_backend: A[

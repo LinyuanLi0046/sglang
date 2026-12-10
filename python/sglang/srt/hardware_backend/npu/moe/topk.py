@@ -19,7 +19,12 @@ from sglang.srt.layers.moe.topk import (
     routing_simulation_enabled,
     select_experts,
 )
-from sglang.srt.layers.moe.utils import has_per_rank_fused_shared_slots
+from sglang.srt.layers.moe.utils import (
+    get_moe_a2a_backend,
+    get_moe_ascend_ops_config,
+    has_per_rank_fused_shared_slots,
+)
+from sglang.srt.runtime_context import get_exec, get_forward
 
 if TYPE_CHECKING:
     from sglang.srt.eplb.expert_location_dispatch import ExpertLocationDispatchInfo
@@ -214,14 +219,21 @@ def _finalize_topk_npu(
             topk_weights = torch.cat([topk_weights, shared_weights], dim=-1)
     else:
         topk_ids = routed_ids
-    # NPU dispatch retains valid IDs; duplicating a padded row's routes onto
+
     # expert zero can exceed per-expert capacity in fused dispatch backends.
     _zero_topk_weights_padded_region(topk_weights, num_token_non_padded)
     recorder_ids = routed_ids
     if num_token_non_padded is not None:
         rows = torch.arange(topk_ids.shape[0], device=topk_ids.device)
-        recorder_ids = routed_ids.masked_fill(
-            (rows >= num_token_non_padded)[:, None], -1
-        )
+        if get_exec().moe.expert_distribution_recorder_mode is not None:
+            recorder_ids = routed_ids.masked_fill(
+                (rows >= num_token_non_padded)[:, None], -1
+            )
+        if (
+            get_forward().is_extend_in_batch
+            and get_moe_a2a_backend().is_ascend_ops()
+            and get_moe_ascend_ops_config().prefill != "alltoallv"
+        ):
+            topk_ids.masked_fill_((rows >= num_token_non_padded)[:, None], -1)
     get_global_expert_distribution_recorder().on_select_experts(topk_ids=recorder_ids)
     return StandardTopKOutput(topk_weights, topk_ids, router_logits)

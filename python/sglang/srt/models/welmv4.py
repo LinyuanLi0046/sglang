@@ -22,6 +22,7 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple, Union
 import torch
 import torch.nn.functional as F
 from sglang.srt.configs.model_config import get_welmv4_layerwise_sliding_windows
+from sglang.srt.environ import envs
 from sglang.srt.layers.layer_boundary.adapters.attention import attn_tp_gather
 from sglang.srt.layers.layer_boundary.ops import (
     attn_tp_all_reduce,
@@ -69,8 +70,16 @@ if is_npu():
     )
     from sglang.kernels.welm_kernels_npu.sigmod_mul import inplace_sigmoid_mul_npu
     from sglang.kernels.welm_kernels_npu.welm_rope import welmv4_inplace_rope_npu
+    from sglang.srt.hardware_backend.npu.cmo import (
+        prepare_weight_cache,
+        wait_cmo_stream,
+    )
     from sglang.srt.hardware_backend.npu.modules.welm_attention_gqa_preprocess import (
         forward_gqa_prepare_npu,
+    )
+    from sglang.srt.hardware_backend.npu.utils import (
+        process_shared_expert,
+        wait_share_stream,
     )
 
 
@@ -493,6 +502,19 @@ class WelmAttention(nn.Module):
 
         self.fused_qkv = os.getenv("SGLANG_NPU_WELMV4_FUSED_QKV", "0") == "1"
 
+    def get_qkv_prefetch_weights(self):
+        # Packed BF16 source/consumer projections replace the original QKV
+        # weight. MXFP8 instead uses the loader's final weight and block scale.
+        packed = getattr(self, "qkv_proj_weight", None)
+        if not self.is_mx and packed is not None:
+            return packed
+        if self.is_mx:
+            scale = getattr(self.qkv_proj, "weight_scale_inv", None)
+            if scale is None:
+                scale = self.qkv_proj.weight_scale
+            return [self.qkv_proj.weight, scale]
+        return self.qkv_proj.weight
+
     def forward(self, hidden, positions, batch, mirror_kv, tail):
         q, k, v, kv_cache_written = forward_gqa_prepare_npu(
             self, positions, hidden, batch, mirror_kv, tail
@@ -524,6 +546,7 @@ class WelmMoE(nn.Module):
         self.score_func = getattr(config, "router_score_func", "softmax")
         self.use_bias = config.moe_routing_type == "expert_bias"
         self.layer_id = layer_id
+        self.use_multi_stream = envs.SGLANG_NPU_USE_MULTI_STREAM.get()
         self.expert_bias = nn.Parameter(
             torch.zeros(config.num_experts, dtype=torch.float32)
         )
@@ -568,12 +591,11 @@ class WelmMoE(nn.Module):
             if getattr(config, "has_shared_expert_gate", True):
                 self.shared_expert_gate = nn.Linear(config.hidden_size, 1, bias=False)
 
-    def route(self, hidden):
+    def topk(self, hidden, logits):
         if not hidden.shape[0]:
             weights = hidden.new_empty((0, self.top_k), dtype=torch.float32)
             ids = hidden.new_empty((0, self.top_k), dtype=torch.int32)
             return StandardTopKOutput(weights, ids, None)
-        logits = torch.mm(hidden, self.router_weight_t, out_dtype=torch.float32)
         norm_type = 0 if self.score_func == "softmax" else (1 if self.renorm else 3)
         weights, ids, _ = torch.ops.npu.npu_moe_gating_top_k(
             logits,
@@ -590,12 +612,35 @@ class WelmMoE(nn.Module):
         )
         return StandardTopKOutput(weights.float(), ids.int(), logits)
 
+    def _forward_shared_expert(self, hidden):
+        shared = self.shared_expert(hidden)
+        if self.shared_expert_gate is not None:
+            shared = torch.sigmoid(self.shared_expert_gate(hidden)) * shared
+        return shared
+
     def forward(
-        self, hidden, mode, *, local_slice=None, final_residual=None
+        self,
+        hidden,
+        mode,
+        *,
+        disable_shared_overlap=False,
+        local_slice=None,
+        final_residual=None,
     ):
         if mode == "standard" and not hidden.shape[0]:
             return hidden
-        topk = self.route(hidden)
+        overlap_shared = (
+            self.use_multi_stream
+            and self.shared_expert is not None
+            and hidden.shape[0] > 0
+            and not disable_shared_overlap
+        )
+        shared = logits = None
+        if hidden.shape[0]:
+            logits = torch.mm(hidden, self.router_weight_t, out_dtype=torch.float32)
+            if overlap_shared:
+                shared = process_shared_expert(hidden, self._forward_shared_expert)
+        topk = self.topk(hidden, logits)
         if self.ep and mode in ("allreduce", "low_latency", "allgather"):
             from sglang.srt.runtime_context import get_forward
 
@@ -608,9 +653,11 @@ class WelmMoE(nn.Module):
         if final_residual is not None:
             routed = routed.float() + final_residual.float()
         if self.shared_expert is not None and hidden.shape[0]:
-            shared = self.shared_expert(hidden)
-            if self.shared_expert_gate is not None:
-                shared = torch.sigmoid(self.shared_expert_gate(hidden)) * shared
+            if overlap_shared:
+                wait_share_stream()
+                shared.record_stream(torch.get_device_module().current_stream())
+            else:
+                shared = self._forward_shared_expert(hidden)
             routed = routed + (shared.float() if final_residual is not None else shared)
         if not self.ep and get_parallel().moe_tp_size > 1:
             routed = get_parallel().moe_tp_group.all_reduce(routed)
@@ -1093,6 +1140,10 @@ class WelmModel(nn.Module):
         mirror_kv = {}
         tail = None
         for layer in self.layers:
+            mirror = layer.layer_id >= self.first_mirror
+            prefetch = rows > 0 and (not group_extend or mirror)
+            if prefetch:
+                prepare_weight_cache(hidden, layer.self_attn.get_qkv_prefetch_weights())
             hidden, residual = layer.prepare_attention(hidden, residual)
             if previous_sharded and rows:
                 hidden = attn_tp_gather(hidden, owned=True)[:rows]
@@ -1105,7 +1156,6 @@ class WelmModel(nn.Module):
                     previous_sharded = False
                 residual = residual[tail]
                 rows = tail.numel()
-            mirror = layer.layer_id >= self.first_mirror
             geometry = (
                 row_metadata.mirror
                 if group_extend and mirror
@@ -1121,11 +1171,15 @@ class WelmModel(nn.Module):
             # any cross-rank MoE communication.
             cross_dp = parallel.attn_dp_size > 1 and not self.ep
             sharded = tp > 1 and (self.ep and mode != "allreduce" or cross_dp)
+            if prefetch:
+                wait_cmo_stream()
             partial = (
                 layer.self_attn(hidden, positions, forward_batch, mirror_kv, tail)
                 if rows
                 else hidden
             )
+            if prefetch:
+                prepare_weight_cache(partial, layer.mlp.router_weight_t)
             shard_rows = geometry.shard_rows
             if sharded and rows:
                 partial = attn_tp_reduce_scatter(
@@ -1143,6 +1197,8 @@ class WelmModel(nn.Module):
                 if previous_sharded and rows:
                     residual = attn_tp_gather(residual, owned=True)[:rows]
             hidden, residual = layer.prepare_moe(partial, residual)
+            if prefetch:
+                wait_cmo_stream()
             # Single-rank exp rounds only after adding routed, residual and
             # shared in FP32 at the last layer.
             final = layer.layer_id == len(self.layers) - 1 and parallel.tp_size == 1
@@ -1152,25 +1208,37 @@ class WelmModel(nn.Module):
                         _pad_rows(hidden, geometry.max_rows).contiguous(), dim=0
                     )
                     hidden = layer.mlp(
-                        gathered, mode, local_slice=geometry.moe_local_slice
+                        gathered,
+                        mode,
+                        disable_shared_overlap=group_extend and not mirror,
+                        local_slice=geometry.moe_local_slice,
                     )
             elif mode == "allgather":
                 with get_forward().scoped(
                     ascend_ops_transport="allgather",
                     ascend_allgather_row_sizes=row_sizes,
                 ):
-                    hidden = layer.mlp(hidden, mode)
+                    hidden = layer.mlp(
+                        hidden,
+                        mode,
+                        disable_shared_overlap=group_extend and not mirror,
+                    )
             elif mode == "prefill":
                 with get_forward().scoped(
                     is_extend_in_batch=True,
                     moe_input_attn_tp_sliced=sharded,
                     ascend_allgather_row_sizes=row_sizes,
                 ):
-                    hidden = layer.mlp(hidden, mode)
+                    hidden = layer.mlp(
+                        hidden,
+                        mode,
+                        disable_shared_overlap=group_extend and not mirror,
+                    )
             else:
                 hidden = layer.mlp(
                     hidden,
                     mode,
+                    disable_shared_overlap=group_extend and not mirror,
                     final_residual=residual if final else None,
                 )
             if final:

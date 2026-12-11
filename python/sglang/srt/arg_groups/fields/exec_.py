@@ -1111,7 +1111,14 @@ class ExecMoe(msgspec.Struct):
             "Configuration for the ascend_ops MoE backend used by the main "
             "model and/or speculative draft as a JSON object, "
             'for example {"prefill":"alltoallv","decode":"fused_op"}. '
-            "Either phase can select fused_op to use MegaMoE."
+            "On models supporting MegaMoE, either phase can select fused_op. "
+            "WeLM EP requires TP=EP. With attention TP, prefill accepts "
+            "alltoallv (default) or allgather, mirror only accepts allreduce "
+            "(default), and decode accepts low_latency or allreduce. With "
+            "attention DP, prefill requires allgather, mirror only accepts "
+            "allgather (default), and decode accepts low_latency or allgather. "
+            "Decode defaults to low_latency in both cases. The mirror field "
+            "selects the prefill Mirror suffix."
         ),
     ] = None
     elastic_ep_backend: A[
@@ -1288,8 +1295,8 @@ class ExecOffload(msgspec.Struct):
     ple_offload_embedding: A[
         Optional[bool],
         Arg(
-            help="Offload Qwen4 PLE n-gram embedding weights to CPU pinned "
-            "memory. Enabled by default for BF16 Qwen4-Exp on CUDA; use "
+            help="Offload Qwen4 PLE n-gram weights or Ascend WeLMv4 base and "
+            "OE embedding weights to host memory. Enabled by default for BF16 Qwen4-Exp on CUDA; use "
             "--no-ple-offload-embedding to disable.",
             action=argparse.BooleanOptionalAction,
             resolvable=True,
@@ -1299,12 +1306,12 @@ class ExecOffload(msgspec.Struct):
     ple_offload_backend: A[
         str,
         Arg(
-            help="Host storage for the offloaded Qwen4 PLE n-gram table. "
+            help="Host storage for offloaded embedding tables. "
             "'pinned' (default) uses CPU pinned memory. 'file' maps a sparse "
             "file under --ple-offload-dir and lets the gather kernel read it "
             "directly; use it on unified-memory devices (e.g. GB10 / DGX Spark) "
             "where pinned host memory comes out of the same pool as the model "
-            "weights. Requires a device that reports "
+            "weights. The CUDA file backend requires a device that reports "
             "cudaDevAttrPageableMemoryAccess (GB10, or HMM).",
             choices=["pinned", "file"],
         ),

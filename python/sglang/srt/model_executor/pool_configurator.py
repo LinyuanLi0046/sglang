@@ -1297,6 +1297,8 @@ class SWARequestCapPoolConfigurator(HybridSWAPoolConfigurator):
     def is_applicable(kvc: KVCacheConfigurator) -> bool:
         """True when a radix-disabled hybrid SWA cache can be sized from
         explicit max requests."""
+        if get_schedule().disable_swa_chunk_cap:
+            return False
         if get_schedule().max_running_requests is None:
             return False
         if not get_memory().disable_radix_cache:

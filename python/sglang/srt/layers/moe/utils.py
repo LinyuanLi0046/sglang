@@ -133,7 +133,10 @@ class AscendOpsConfig:
       or ``alltoallv`` (TP AllToAllv -> compute -> TP AllToAllv).
     - ``decode``: ``low_latency`` (EP MC2 dispatch_v2 -> gmm -> activation ->
       gmm -> combine_v2).
-    - Either phase can select ``fused_op`` (MegaMoE dispatch, FFN and combine).
+    - Models supporting MegaMoE can select ``fused_op`` in either phase.
+    - WeLM additionally accepts ``allreduce`` and ``allgather`` for decode. Its
+      ``mirror`` field selects ``allreduce`` or ``allgather`` for the prefill
+      Mirror suffix, subject to the model's attention-parallelism constraints.
     - ``ll_dispatch_alg`` / ``ll_combine_alg``: the ``comm_alg`` handed to the
       MC2 dispatch/combine ops of the ``low_latency`` path. The defaults are the
       ones recommended by the operator owners (full-mesh dispatch, default
@@ -141,12 +144,13 @@ class AscendOpsConfig:
     """
 
     PREFILL_CHOICES = ("allgather", "alltoallv", "fused_op")
-    DECODE_CHOICES = ("low_latency", "fused_op")
+    DECODE_CHOICES = ("low_latency", "fused_op", "allreduce", "allgather")
 
     prefill: str = "alltoallv"
     decode: str = "low_latency"
     ll_dispatch_alg: str = "fullmesh_v1"
     ll_combine_alg: str = ""
+    mirror: Optional[str] = None
 
     def __post_init__(self) -> None:
         if self.prefill not in self.PREFILL_CHOICES:
@@ -158,6 +162,14 @@ class AscendOpsConfig:
             raise ValueError(
                 f"invalid moe-ascend-ops-config decode mode {self.decode!r}; "
                 f"expected one of {self.DECODE_CHOICES}"
+            )
+        if self.mirror is not None and self.mirror not in (
+            "allreduce",
+            "allgather",
+        ):
+            raise ValueError(
+                f"invalid moe-ascend-ops-config mirror mode {self.mirror!r}, "
+                "expected one of ('allreduce', 'allgather')"
             )
 
     @property
@@ -184,21 +196,17 @@ class AscendOpsConfig:
         unknown = set(data) - {
             "prefill",
             "decode",
+            "mirror",
             "ll_dispatch_alg",
             "ll_combine_alg",
         }
         if unknown:
             raise ValueError(
                 f"moe-ascend-ops-config has unknown keys {sorted(unknown)}; "
-                "only 'prefill', 'decode', 'll_dispatch_alg' and "
+                "only 'prefill', 'decode', 'mirror', 'll_dispatch_alg' and "
                 "'ll_combine_alg' are supported"
             )
-        return cls(
-            prefill=data.get("prefill", cls.prefill),
-            decode=data.get("decode", cls.decode),
-            ll_dispatch_alg=data.get("ll_dispatch_alg", cls.ll_dispatch_alg),
-            ll_combine_alg=data.get("ll_combine_alg", cls.ll_combine_alg),
-        )
+        return cls(**data)
 
 
 class _MoeRunnerBackendPredicates:

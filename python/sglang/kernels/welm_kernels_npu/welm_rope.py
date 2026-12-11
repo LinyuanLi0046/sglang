@@ -1,0 +1,1789 @@
+"""WeLM rotary embedding kernels for prefill, decode and Mirror layers."""
+
+import inspect
+from typing import Optional, Sequence
+
+import torch
+import triton
+import triton.language as tl
+
+from sglang.kernels.welm_kernels_npu.launch_utils import _get_num_sms
+
+_WELMV4_ROPE_PREFILL_TOKEN_BLOCK = 64
+# Triton kernels can only read module globals that are tl.constexpr instances.
+_WELMV4_ROPE_PREFILL_TOKEN_BLOCK_TL = tl.constexpr(_WELMV4_ROPE_PREFILL_TOKEN_BLOCK)
+_WELMV4_ROPE_PREFILL_EXACT64_THRESHOLD = 576
+_WELMV4_ROPE_PREFILL_ALL_M_THRESHOLD = 640
+_WELMV4_ROPE_PROGRAMS_PER_VECTOR_CORE = 8
+_WELMV4_ROPE_PREFILL_NUM_STAGES = 1
+
+
+# Ascend frontends that support this hint can skip filling unused RoPE lanes.
+if "care_padding" in inspect.signature(tl.load).parameters:
+
+    @triton.jit
+    def _rope_load(pointer, mask=None, other: tl.constexpr = None):
+        return tl.load(pointer, mask=mask, other=other, care_padding=False)
+
+else:
+    _rope_load = tl.load
+
+
+def build_welmv4_rope_segment_tile_starts(
+    segment_lengths: Optional[Sequence[int]],
+    *,
+    batch_size: int,
+    num_position_tokens: int,
+    ordinary_prefill: bool,
+) -> Optional[list[int]]:
+    """Build 64-token tile starts for independently contiguous requests.
+
+    The final entry is a sentinel.  Consequently, the next entry is both the
+    end of a short tail tile and the start of the following tile/request.
+    Metadata is also needed by fused QKV for short multi-request prefill;
+    constructing it must not depend on the standalone RoPE kernel threshold.
+    Return ``None`` whenever the framework cannot prove that the supplied
+    positions contain exactly one concatenated segment per request.
+    """
+    if not ordinary_prefill or batch_size <= 1 or segment_lengths is None:
+        return None
+    if len(segment_lengths) != batch_size:
+        return None
+
+    lengths = [int(length) for length in segment_lengths]
+    if any(length < 0 for length in lengths):
+        return None
+    if sum(lengths) != num_position_tokens:
+        return None
+
+    tile_starts: list[int] = []
+    segment_start = 0
+    for length in lengths:
+        tile_starts.extend(
+            range(
+                segment_start,
+                segment_start + length,
+                _WELMV4_ROPE_PREFILL_TOKEN_BLOCK,
+            )
+        )
+        segment_start += length
+    tile_starts.append(segment_start)
+    return tile_starts
+
+
+@triton.jit(do_not_specialize=["batch_size", "capacity"])
+def _welmv4_rope_segment_scan_npu(
+    segment_lengths_ptr: tl.tensor,
+    request_offsets_ptr: tl.tensor,
+    tile_offsets_ptr: tl.tensor,
+    empty_count_ptr: tl.tensor,
+    segment_tile_starts_ptr: tl.tensor,
+    batch_size: int,
+    capacity: int,
+):
+    """Scan request/tile offsets and write the fixed-buffer sentinel."""
+    request_offset = 0
+    tile_offset = 0
+    tl.store(request_offsets_ptr, 0)
+    tl.store(tile_offsets_ptr, 0)
+    for request_id in range(batch_size):
+        length = tl.load(segment_lengths_ptr + request_id)
+        request_offset += length
+        tile_offset += tl.cdiv(length, _WELMV4_ROPE_PREFILL_TOKEN_BLOCK_TL)
+        tl.store(request_offsets_ptr + request_id + 1, request_offset)
+        tl.store(tile_offsets_ptr + request_id + 1, tile_offset)
+    tl.store(empty_count_ptr, capacity - tile_offset)
+    tl.store(segment_tile_starts_ptr + capacity, request_offset)
+
+
+@triton.jit(do_not_specialize=["batch_size", "search_steps", "capacity"])
+def _welmv4_rope_segment_emit_npu(
+    request_offsets_ptr: tl.tensor,
+    tile_offsets_ptr: tl.tensor,
+    empty_count_ptr: tl.tensor,
+    segment_tile_starts_ptr: tl.tensor,
+    batch_size: int,
+    search_steps: int,
+    capacity: int,
+):
+    """Emit leading-empty and real 64-token request tiles with a bounded grid."""
+    empty_count = tl.load(empty_count_ptr)
+    for tile_id in tl.range(
+        tl.program_id(0), capacity, tl.num_programs(0), num_stages=1
+    ):
+        if tile_id < empty_count:
+            tl.store(segment_tile_starts_ptr + tile_id, 0)
+        else:
+            real_tile_id = tile_id - empty_count
+            # upper_bound(tile_offsets[1:], real_tile_id) - 1. Zero-length
+            # requests are skipped, although the wrapper currently requires >0.
+            low = 0
+            high = batch_size
+            # Ascend supports dynamic for+if, not while. floor(log2(B)) + 1
+            # iterations cover every upper_bound search, including powers of two.
+            for _ in range(search_steps):
+                if low < high:
+                    mid = (low + high) // 2
+                    if tl.load(tile_offsets_ptr + mid + 1) <= real_tile_id:
+                        low = mid + 1
+                    else:
+                        high = mid
+            request_id = low
+            request_start = tl.load(request_offsets_ptr + request_id)
+            request_tile_start = tl.load(tile_offsets_ptr + request_id)
+            token_start = request_start + _WELMV4_ROPE_PREFILL_TOKEN_BLOCK_TL * (
+                real_tile_id - request_tile_start
+            )
+            tl.store(segment_tile_starts_ptr + tile_id, token_start)
+
+
+def build_welmv4_rope_segment_tile_starts_npu(
+    segment_lengths: torch.Tensor,
+    *,
+    segment_lengths_cpu: Optional[Sequence[int]],
+    batch_size: int,
+    num_position_tokens: int,
+    ordinary_prefill: bool,
+) -> Optional[torch.Tensor]:
+    """Build a fixed-capacity device tile list without host/device transfers."""
+    if (
+        not ordinary_prefill
+        or batch_size <= 1
+        or segment_lengths_cpu is None
+        or len(segment_lengths_cpu) != batch_size
+        or segment_lengths.numel() != batch_size
+    ):
+        return None
+    lengths = [int(length) for length in segment_lengths_cpu]
+    if any(length <= 0 for length in lengths):
+        return None
+    num_tokens = sum(lengths)
+    if num_tokens <= 0 or num_tokens != num_position_tokens:
+        return None
+
+    # sum(ceil(length / 64)) <= ceil(sum(length) / 64) + B - 1.
+    # Unused leading entries become empty [0, 0) tiles, so consumers can use
+    # the fixed shape directly without learning the exact device-side count.
+    capacity = (
+        triton.cdiv(num_tokens, _WELMV4_ROPE_PREFILL_TOKEN_BLOCK) + batch_size - 1
+    )
+    device = segment_lengths.device
+    request_offsets = torch.empty(batch_size + 1, dtype=torch.int32, device=device)
+    tile_offsets = torch.empty(batch_size + 1, dtype=torch.int32, device=device)
+    empty_count = torch.empty(1, dtype=torch.int32, device=device)
+    segment_tile_starts = torch.empty(capacity + 1, dtype=torch.int32, device=device)
+    _welmv4_rope_segment_scan_npu[(1,)](
+        segment_lengths,
+        request_offsets,
+        tile_offsets,
+        empty_count,
+        segment_tile_starts,
+        batch_size,
+        capacity,
+    )
+    _welmv4_rope_segment_emit_npu[(min(capacity, 65535),)](
+        request_offsets,
+        tile_offsets,
+        empty_count,
+        segment_tile_starts,
+        batch_size,
+        batch_size.bit_length(),
+        capacity,
+    )
+    return segment_tile_starts
+
+
+@triton.jit
+def _rope_npu(
+    data_ptr: tl.tensor,
+    cos: tl.tensor,
+    sin: tl.tensor,
+    num_heads: tl.constexpr,
+    num_heads_blocked: tl.constexpr,
+    head_dim: tl.constexpr,
+    rope_dim: tl.constexpr,
+):
+    """单 token 多 head 的 RoPE 辅助 kernel (就地修改)。
+
+    [优化] 消除 trans/split/join/reshape 等 layout 变换,改为分两半
+    load → 计算 → 分两半 store,所有访存行优先连续,避免 NPU store
+    转置退化。计算逻辑 (GPT-NeoX rotate-half) 完全等价。
+    """
+    half_rope_dim: tl.constexpr = rope_dim // 2
+    num_head_offset = tl.arange(0, num_heads_blocked)
+    half_rope_offset = tl.arange(0, half_rope_dim)
+    mask = num_head_offset[:, None] < num_heads
+    base = data_ptr + num_head_offset[:, None] * head_dim
+    # 分两半加载: 前半 x1 与后半 x2,每半沿 rope 维度连续
+    x1 = _rope_load(base + half_rope_offset[None, :], mask=mask)
+    x2 = _rope_load(
+        base + (half_rope_dim + half_rope_offset)[None, :],
+        mask=mask,
+    )
+    # GPT-NeoX rotate-half
+    x_out1 = x1 * cos - x2 * sin
+    x_out2 = x1 * sin + x2 * cos
+    # 分两半存储: 行优先连续写回,无转置退化
+    tl.store(base + half_rope_offset[None, :], x_out1, mask=mask)
+    tl.store(base + (half_rope_dim + half_rope_offset)[None, :], x_out2, mask=mask)
+
+
+@triton.jit(do_not_specialize=["N", "BS"])
+def _welmv4_inplace_rope_kernel_npu(
+    q_ptr: tl.tensor,
+    k_ptr: tl.tensor,
+    position_ptr: tl.tensor,
+    cos_sin_cache_ptr: tl.tensor,
+    last_index_ptr: tl.tensor,
+    N: int,
+    BS: int,
+    q_token_stride: tl.constexpr,
+    k_token_stride: tl.constexpr,
+    head_dim: tl.constexpr,
+    rope_dim: tl.constexpr,
+    num_stages: tl.constexpr,
+    num_q_heads: tl.constexpr,
+    num_k_heads: tl.constexpr,
+    num_q_heads_blocked: tl.constexpr,
+    num_k_heads_blocked: tl.constexpr,
+):
+    """Apply tail RoPE in place, using last_index for Mirror query positions."""
+    half_rope_dim: tl.constexpr = rope_dim // 2
+    cos_off = tl.arange(0, half_rope_dim)
+    sin_off = tl.arange(half_rope_dim, rope_dim)
+    for token_id in tl.range(
+        tl.program_id(0), N, tl.num_programs(0), num_stages=num_stages
+    ):
+        position_id = tl.load(position_ptr + token_id).to(tl.int32)
+        cos_sin_cache = _rope_load(cos_sin_cache_ptr + position_id * rope_dim + cos_off)
+        sin_sin_cache = _rope_load(cos_sin_cache_ptr + position_id * rope_dim + sin_off)
+        q_data_ptr = q_ptr + token_id * q_token_stride + head_dim - rope_dim
+        k_data_ptr = k_ptr + token_id * k_token_stride + head_dim - rope_dim
+        _rope_npu(
+            k_data_ptr,
+            cos_sin_cache,
+            sin_sin_cache,
+            num_k_heads,
+            num_k_heads_blocked,
+            head_dim,
+            rope_dim,
+        )
+        if last_index_ptr is not None:
+            if token_id < BS:
+                position_id = tl.load(last_index_ptr + token_id).to(tl.int32)
+                position_id = tl.load(position_ptr + position_id).to(tl.int32)
+                cos_sin_cache = _rope_load(
+                    cos_sin_cache_ptr + position_id * rope_dim + cos_off,
+                )
+                sin_sin_cache = _rope_load(
+                    cos_sin_cache_ptr + position_id * rope_dim + sin_off,
+                )
+                _rope_npu(
+                    q_data_ptr,
+                    cos_sin_cache,
+                    sin_sin_cache,
+                    num_q_heads,
+                    num_q_heads_blocked,
+                    head_dim,
+                    rope_dim,
+                )
+        else:
+            _rope_npu(
+                q_data_ptr,
+                cos_sin_cache,
+                sin_sin_cache,
+                num_q_heads,
+                num_q_heads_blocked,
+                head_dim,
+                rope_dim,
+            )
+
+
+@triton.jit
+def _welmv4_apply_token_block_rope_npu(
+    data_ptr: tl.tensor,
+    token_offsets: tl.tensor,
+    token_stride: tl.constexpr,
+    cos: tl.tensor,
+    sin: tl.tensor,
+    token_mask: tl.tensor,
+    masked: tl.constexpr,
+    head_dim: tl.constexpr,
+    rope_dim: tl.constexpr,
+):
+    half_rope_dim: tl.constexpr = rope_dim // 2
+    rope_offsets = tl.arange(0, half_rope_dim)
+    base = data_ptr + token_offsets[:, None] * token_stride
+    mask = token_mask[:, None]
+    if masked:
+        x1 = _rope_load(
+            base + rope_offsets[None, :],
+            mask=mask,
+            other=0.0,
+        )
+        x2 = _rope_load(
+            base + half_rope_dim + rope_offsets[None, :],
+            mask=mask,
+            other=0.0,
+        )
+    else:
+        x1 = _rope_load(base + rope_offsets[None, :])
+        x2 = _rope_load(base + half_rope_dim + rope_offsets[None, :])
+    out1 = x1 * cos - x2 * sin
+    out2 = x1 * sin + x2 * cos
+    if masked:
+        tl.store(base + rope_offsets[None, :], out1, mask=mask)
+        tl.store(base + half_rope_dim + rope_offsets[None, :], out2, mask=mask)
+    else:
+        tl.store(base + rope_offsets[None, :], out1)
+        tl.store(base + half_rope_dim + rope_offsets[None, :], out2)
+
+
+@triton.jit
+def _welmv4_apply_token_head_block_rope_npu(
+    data_ptr: tl.tensor,
+    token_offsets: tl.tensor,
+    token_stride: tl.constexpr,
+    cos: tl.tensor,
+    sin: tl.tensor,
+    num_heads: tl.constexpr,
+    head_dim: tl.constexpr,
+    rope_dim: tl.constexpr,
+):
+    half_rope_dim: tl.constexpr = rope_dim // 2
+    head_offsets = tl.arange(0, num_heads)
+    rope_offsets = tl.arange(0, half_rope_dim)
+    base = (
+        data_ptr
+        + token_offsets[:, None, None] * token_stride
+        + head_offsets[None, :, None] * head_dim
+    )
+    x1 = _rope_load(base + rope_offsets[None, None, :])
+    x2 = _rope_load(base + half_rope_dim + rope_offsets[None, None, :])
+    cos = cos[:, None, :]
+    sin = sin[:, None, :]
+    out1 = x1 * cos - x2 * sin
+    out2 = x1 * sin + x2 * cos
+    tl.store(base + rope_offsets[None, None, :], out1)
+    tl.store(base + half_rope_dim + rope_offsets[None, None, :], out2)
+
+
+@triton.jit
+def _welmv4_apply_masked_token_head_block_rope_npu(
+    data_ptr: tl.tensor,
+    token_offsets: tl.tensor,
+    token_stride: tl.constexpr,
+    cos: tl.tensor,
+    sin: tl.tensor,
+    token_mask: tl.tensor,
+    num_heads: tl.constexpr,
+    head_dim: tl.constexpr,
+    rope_dim: tl.constexpr,
+):
+    """Apply RoPE to a power-of-two head tile with segment-tail masks."""
+    half_rope_dim: tl.constexpr = rope_dim // 2
+    head_offsets = tl.arange(0, num_heads)
+    rope_offsets = tl.arange(0, half_rope_dim)
+    base = (
+        data_ptr
+        + token_offsets[:, None, None] * token_stride
+        + head_offsets[None, :, None] * head_dim
+    )
+    mask = token_mask[:, None, None]
+    x1 = _rope_load(
+        base + rope_offsets[None, None, :],
+        mask=mask,
+        other=0.0,
+    )
+    x2 = _rope_load(
+        base + half_rope_dim + rope_offsets[None, None, :],
+        mask=mask,
+        other=0.0,
+    )
+    cos = cos[:, None, :]
+    sin = sin[:, None, :]
+    out1 = x1 * cos - x2 * sin
+    out2 = x1 * sin + x2 * cos
+    tl.store(base + rope_offsets[None, None, :], out1, mask=mask)
+    tl.store(
+        base + half_rope_dim + rope_offsets[None, None, :],
+        out2,
+        mask=mask,
+    )
+
+
+@triton.jit(do_not_specialize=["num_token_blocks", "N"])
+def _welmv4_inplace_rope_prefill_kernel_npu(
+    q_ptr: tl.tensor,
+    k_ptr: tl.tensor,
+    position_ptr: tl.tensor,
+    cos_sin_cache_ptr: tl.tensor,
+    num_token_blocks: int,
+    N: int,
+    q_token_stride: tl.constexpr,
+    k_token_stride: tl.constexpr,
+    head_dim: tl.constexpr,
+    rope_dim: tl.constexpr,
+    token_block: tl.constexpr,
+    masked: tl.constexpr,
+    num_stages: tl.constexpr,
+    num_q_heads: tl.constexpr,
+    num_k_heads: tl.constexpr,
+):
+    """A5 blocked prefill kernel for the WeLM head_dim=256/rope_dim=64 path."""
+    half_rope_dim: tl.constexpr = rope_dim // 2
+    token_offsets = tl.arange(0, token_block)
+    cos_offsets = tl.arange(0, half_rope_dim)
+    sin_offsets = tl.arange(half_rope_dim, rope_dim)
+    for block_id in tl.range(
+        tl.program_id(0),
+        num_token_blocks,
+        tl.num_programs(0),
+        num_stages=num_stages,
+    ):
+        token_base = block_id * token_block
+        token_mask = token_base + token_offsets < N
+        if masked:
+            position_ids = tl.load(
+                position_ptr + token_base + token_offsets,
+                mask=token_mask,
+                other=0,
+            ).to(tl.int32)
+            cos = _rope_load(
+                cos_sin_cache_ptr
+                + position_ids[:, None] * rope_dim
+                + cos_offsets[None, :],
+                mask=token_mask[:, None],
+                other=0.0,
+            )
+            sin = _rope_load(
+                cos_sin_cache_ptr
+                + position_ids[:, None] * rope_dim
+                + sin_offsets[None, :],
+                mask=token_mask[:, None],
+                other=0.0,
+            )
+        else:
+            position_ids = tl.load(position_ptr + token_base + token_offsets).to(
+                tl.int32
+            )
+            cos = _rope_load(
+                cos_sin_cache_ptr
+                + position_ids[:, None] * rope_dim
+                + cos_offsets[None, :],
+            )
+            sin = _rope_load(
+                cos_sin_cache_ptr
+                + position_ids[:, None] * rope_dim
+                + sin_offsets[None, :],
+            )
+            # Runtime position rows are genuinely discrete on the generic
+            # path.  Avoid the backend's scalarized per-row GM copies.
+            tl.extra.cann.extension.compile_hint(cos, "mayDiscretememaccess")
+            tl.extra.cann.extension.compile_hint(sin, "mayDiscretememaccess")
+
+        k_data = k_ptr + token_base * k_token_stride + head_dim - rope_dim
+        if num_k_heads == 1:
+            _welmv4_apply_token_block_rope_npu(
+                k_data,
+                token_offsets,
+                k_token_stride,
+                cos,
+                sin,
+                token_mask,
+                masked,
+                head_dim,
+                rope_dim,
+            )
+        else:
+            for k_head_id in tl.range(0, num_k_heads, num_stages=1):
+                _welmv4_apply_token_block_rope_npu(
+                    k_data + k_head_id * head_dim,
+                    token_offsets,
+                    k_token_stride,
+                    cos,
+                    sin,
+                    token_mask,
+                    masked,
+                    head_dim,
+                    rope_dim,
+                )
+        if masked:
+            q_data = q_ptr + token_base * q_token_stride + head_dim - rope_dim
+            if num_q_heads == 6:
+                for head_id in tl.static_range(0, num_q_heads):
+                    _welmv4_apply_token_block_rope_npu(
+                        q_data + head_id * head_dim,
+                        token_offsets,
+                        q_token_stride,
+                        cos,
+                        sin,
+                        token_mask,
+                        masked,
+                        head_dim,
+                        rope_dim,
+                    )
+            else:
+                for q_head_base in tl.range(0, num_q_heads, 2, num_stages=1):
+                    _welmv4_apply_masked_token_head_block_rope_npu(
+                        q_data + q_head_base * head_dim,
+                        token_offsets,
+                        q_token_stride,
+                        cos,
+                        sin,
+                        token_mask,
+                        2,
+                        head_dim,
+                        rope_dim,
+                    )
+        else:
+            q_data = q_ptr + token_base * q_token_stride + head_dim - rope_dim
+            if num_q_heads == 6:
+                # Preserve the production Q6/K1 instruction shape exactly.
+                _welmv4_apply_token_head_block_rope_npu(
+                    q_data,
+                    token_offsets,
+                    q_token_stride,
+                    cos,
+                    sin,
+                    2,
+                    head_dim,
+                    rope_dim,
+                )
+                _welmv4_apply_token_head_block_rope_npu(
+                    q_data + 2 * head_dim,
+                    token_offsets,
+                    q_token_stride,
+                    cos,
+                    sin,
+                    2,
+                    head_dim,
+                    rope_dim,
+                )
+                _welmv4_apply_token_head_block_rope_npu(
+                    q_data + 4 * head_dim,
+                    token_offsets,
+                    q_token_stride,
+                    cos,
+                    sin,
+                    2,
+                    head_dim,
+                    rope_dim,
+                )
+            else:
+                # Q12/Q24 reuse the proven 2-head UB tile without padding to
+                # Q16/Q32. Keep the head loop structured to bound live UB.
+                for q_head_base in tl.range(0, num_q_heads, 2, num_stages=1):
+                    _welmv4_apply_token_head_block_rope_npu(
+                        q_data + q_head_base * head_dim,
+                        token_offsets,
+                        q_token_stride,
+                        cos,
+                        sin,
+                        2,
+                        head_dim,
+                        rope_dim,
+                    )
+
+
+@triton.jit(do_not_specialize=["num_token_blocks", "N"])
+def _welmv4_inplace_rope_contiguous_prefill_kernel_npu(
+    q_ptr: tl.tensor,
+    k_ptr: tl.tensor,
+    position_ptr: tl.tensor,
+    cos_sin_cache_ptr: tl.tensor,
+    num_token_blocks: int,
+    N: int,
+    q_token_stride: tl.constexpr,
+    k_token_stride: tl.constexpr,
+    head_dim: tl.constexpr,
+    rope_dim: tl.constexpr,
+    token_block: tl.constexpr,
+    masked: tl.constexpr,
+    num_stages: tl.constexpr,
+    num_q_heads: tl.constexpr,
+    num_k_heads: tl.constexpr,
+):
+    """A5 fast path for one ordinary-prefill request with contiguous positions."""
+    half_rope_dim: tl.constexpr = rope_dim // 2
+    token_offsets = tl.arange(0, token_block)
+    cos_offsets = tl.arange(0, half_rope_dim)
+    sin_offsets = tl.arange(half_rope_dim, rope_dim)
+    for block_id in tl.range(
+        tl.program_id(0),
+        num_token_blocks,
+        tl.num_programs(0),
+        num_stages=num_stages,
+    ):
+        token_base = block_id * token_block
+        token_mask = token_base + token_offsets < N
+
+        # For one non-speculative extend request, positions are contiguous
+        # from an arbitrary runtime prefix offset.  Express that fact so the
+        # FP32 cache reads lower to regular 2D GM-to-UB transfers.
+        position_base = tl.load(position_ptr + token_base).to(tl.int32)
+        position_ids = position_base + token_offsets
+        if masked:
+            cos = _rope_load(
+                cos_sin_cache_ptr
+                + position_ids[:, None] * rope_dim
+                + cos_offsets[None, :],
+                mask=token_mask[:, None],
+                other=0.0,
+            )
+            sin = _rope_load(
+                cos_sin_cache_ptr
+                + position_ids[:, None] * rope_dim
+                + sin_offsets[None, :],
+                mask=token_mask[:, None],
+                other=0.0,
+            )
+        else:
+            cos = _rope_load(
+                cos_sin_cache_ptr
+                + position_ids[:, None] * rope_dim
+                + cos_offsets[None, :],
+            )
+            sin = _rope_load(
+                cos_sin_cache_ptr
+                + position_ids[:, None] * rope_dim
+                + sin_offsets[None, :],
+            )
+
+        k_data = k_ptr + token_base * k_token_stride + head_dim - rope_dim
+        if num_k_heads == 1:
+            _welmv4_apply_token_block_rope_npu(
+                k_data,
+                token_offsets,
+                k_token_stride,
+                cos,
+                sin,
+                token_mask,
+                masked,
+                head_dim,
+                rope_dim,
+            )
+        elif masked:
+            _welmv4_apply_masked_token_head_block_rope_npu(
+                k_data,
+                token_offsets,
+                k_token_stride,
+                cos,
+                sin,
+                token_mask,
+                2,
+                head_dim,
+                rope_dim,
+            )
+        else:
+            _welmv4_apply_token_head_block_rope_npu(
+                k_data,
+                token_offsets,
+                k_token_stride,
+                cos,
+                sin,
+                2,
+                head_dim,
+                rope_dim,
+            )
+        if masked:
+            q_data = q_ptr + token_base * q_token_stride + head_dim - rope_dim
+            if num_q_heads == 6:
+                for head_id in tl.static_range(0, num_q_heads):
+                    _welmv4_apply_token_block_rope_npu(
+                        q_data + head_id * head_dim,
+                        token_offsets,
+                        q_token_stride,
+                        cos,
+                        sin,
+                        token_mask,
+                        masked,
+                        head_dim,
+                        rope_dim,
+                    )
+            else:
+                for q_head_base in tl.range(0, num_q_heads, 4, num_stages=1):
+                    _welmv4_apply_masked_token_head_block_rope_npu(
+                        q_data + q_head_base * head_dim,
+                        token_offsets,
+                        q_token_stride,
+                        cos,
+                        sin,
+                        token_mask,
+                        4,
+                        head_dim,
+                        rope_dim,
+                    )
+        else:
+            q_data = q_ptr + token_base * q_token_stride + head_dim - rope_dim
+            if num_q_heads == 6:
+                _welmv4_apply_token_head_block_rope_npu(
+                    q_data,
+                    token_offsets,
+                    q_token_stride,
+                    cos,
+                    sin,
+                    2,
+                    head_dim,
+                    rope_dim,
+                )
+                _welmv4_apply_token_head_block_rope_npu(
+                    q_data + 2 * head_dim,
+                    token_offsets,
+                    q_token_stride,
+                    cos,
+                    sin,
+                    2,
+                    head_dim,
+                    rope_dim,
+                )
+                _welmv4_apply_token_head_block_rope_npu(
+                    q_data + 4 * head_dim,
+                    token_offsets,
+                    q_token_stride,
+                    cos,
+                    sin,
+                    2,
+                    head_dim,
+                    rope_dim,
+                )
+            else:
+                for q_head_base in tl.range(0, num_q_heads, 4, num_stages=1):
+                    _welmv4_apply_token_head_block_rope_npu(
+                        q_data + q_head_base * head_dim,
+                        token_offsets,
+                        q_token_stride,
+                        cos,
+                        sin,
+                        4,
+                        head_dim,
+                        rope_dim,
+                    )
+
+
+@triton.jit(do_not_specialize=["num_segment_tiles", "N"])
+def _welmv4_inplace_rope_segmented_prefill_kernel_npu(
+    q_ptr: tl.tensor,
+    k_ptr: tl.tensor,
+    position_ptr: tl.tensor,
+    cos_sin_cache_ptr: tl.tensor,
+    segment_tile_starts_ptr: tl.tensor,
+    num_segment_tiles: int,
+    N: int,
+    q_token_stride: tl.constexpr,
+    k_token_stride: tl.constexpr,
+    head_dim: tl.constexpr,
+    rope_dim: tl.constexpr,
+    token_block: tl.constexpr,
+    num_stages: tl.constexpr,
+    num_q_heads: tl.constexpr,
+    num_k_heads: tl.constexpr,
+):
+    """A5 multi-request prefill path with contiguous positions per segment."""
+    half_rope_dim: tl.constexpr = rope_dim // 2
+    token_offsets = tl.arange(0, token_block)
+    cos_offsets = tl.arange(0, half_rope_dim)
+    sin_offsets = tl.arange(half_rope_dim, rope_dim)
+    for tile_id in tl.range(
+        tl.program_id(0),
+        num_segment_tiles,
+        tl.num_programs(0),
+        num_stages=num_stages,
+    ):
+        token_base = tl.load(segment_tile_starts_ptr + tile_id).to(tl.int32)
+        token_end = tl.load(segment_tile_starts_ptr + tile_id + 1).to(tl.int32)
+        token_mask = token_offsets < token_end - token_base
+
+        # Positions advance regularly inside each request, although different
+        # requests have unrelated runtime prefix lengths.
+        position_base = tl.load(position_ptr + token_base).to(tl.int32)
+        position_ids = position_base + token_offsets
+        cos = _rope_load(
+            cos_sin_cache_ptr + position_ids[:, None] * rope_dim + cos_offsets[None, :],
+            mask=token_mask[:, None],
+            other=0.0,
+        )
+        sin = _rope_load(
+            cos_sin_cache_ptr + position_ids[:, None] * rope_dim + sin_offsets[None, :],
+            mask=token_mask[:, None],
+            other=0.0,
+        )
+
+        k_data = k_ptr + token_base * k_token_stride + head_dim - rope_dim
+        if num_k_heads == 1:
+            _welmv4_apply_token_block_rope_npu(
+                k_data,
+                token_offsets,
+                k_token_stride,
+                cos,
+                sin,
+                token_mask,
+                True,
+                head_dim,
+                rope_dim,
+            )
+        else:
+            _welmv4_apply_masked_token_head_block_rope_npu(
+                k_data,
+                token_offsets,
+                k_token_stride,
+                cos,
+                sin,
+                token_mask,
+                2,
+                head_dim,
+                rope_dim,
+            )
+        q_data = q_ptr + token_base * q_token_stride + head_dim - rope_dim
+        if num_q_heads == 6:
+            _welmv4_apply_masked_token_head_block_rope_npu(
+                q_data,
+                token_offsets,
+                q_token_stride,
+                cos,
+                sin,
+                token_mask,
+                2,
+                head_dim,
+                rope_dim,
+            )
+            _welmv4_apply_masked_token_head_block_rope_npu(
+                q_data + 2 * head_dim,
+                token_offsets,
+                q_token_stride,
+                cos,
+                sin,
+                token_mask,
+                2,
+                head_dim,
+                rope_dim,
+            )
+            _welmv4_apply_masked_token_head_block_rope_npu(
+                q_data + 4 * head_dim,
+                token_offsets,
+                q_token_stride,
+                cos,
+                sin,
+                token_mask,
+                2,
+                head_dim,
+                rope_dim,
+            )
+        else:
+            # DP-attention layouts have 12 or 24 local Q heads.  Vectorizing
+            # four adjacent heads halves the scalar head-loop trips while the
+            # 64 x 4 x 32 BF16/FP32 working set remains below the 248 KiB UB.
+            for q_head_base in tl.range(0, num_q_heads, 4, num_stages=1):
+                _welmv4_apply_masked_token_head_block_rope_npu(
+                    q_data + q_head_base * head_dim,
+                    token_offsets,
+                    q_token_stride,
+                    cos,
+                    sin,
+                    token_mask,
+                    4,
+                    head_dim,
+                    rope_dim,
+                )
+
+
+@triton.jit(do_not_specialize=["num_token_blocks", "N"])
+def _welmv4_inplace_rope_contiguous_mirror_kernel_npu(
+    q_ptr: tl.tensor,
+    k_ptr: tl.tensor,
+    position_ptr: tl.tensor,
+    cos_sin_cache_ptr: tl.tensor,
+    last_index_ptr: tl.tensor,
+    num_token_blocks: int,
+    N: int,
+    q_token_stride: tl.constexpr,
+    k_token_stride: tl.constexpr,
+    head_dim: tl.constexpr,
+    rope_dim: tl.constexpr,
+    token_block: tl.constexpr,
+    num_stages: tl.constexpr,
+    num_q_heads: tl.constexpr,
+    num_q_heads_blocked: tl.constexpr,
+    num_k_heads: tl.constexpr,
+):
+    """A5 BS=1 mirror path for a long globally contiguous K sequence."""
+    half_rope_dim: tl.constexpr = rope_dim // 2
+    token_offsets = tl.arange(0, token_block)
+    cos_offsets = tl.arange(0, half_rope_dim)
+    sin_offsets = tl.arange(half_rope_dim, rope_dim)
+    program_id = tl.program_id(0)
+
+    # Q contains exactly one packed row.  Only program 0 writes it, while all
+    # programs participate in the much larger K workload.
+    if program_id == 0:
+        q_source_token = tl.load(last_index_ptr).to(tl.int32)
+        q_position = tl.load(position_ptr + q_source_token).to(tl.int32)
+        q_cos = _rope_load(cos_sin_cache_ptr + q_position * rope_dim + cos_offsets)
+        q_sin = _rope_load(cos_sin_cache_ptr + q_position * rope_dim + sin_offsets)
+        q_data = q_ptr + head_dim - rope_dim
+        if num_q_heads == 6:
+            _rope_npu(
+                q_data,
+                q_cos,
+                q_sin,
+                num_q_heads,
+                num_q_heads_blocked,
+                head_dim,
+                rope_dim,
+            )
+        else:
+            for q_head_base in tl.range(0, num_q_heads, 2, num_stages=1):
+                _rope_npu(
+                    q_data + q_head_base * head_dim,
+                    q_cos,
+                    q_sin,
+                    2,
+                    2,
+                    head_dim,
+                    rope_dim,
+                )
+
+    # Give each physical AIV one consecutive K-block interval.  N and the
+    # derived block count remain runtime values to avoid shape recompilation.
+    blocks_per_program = tl.cdiv(num_token_blocks, tl.num_programs(0))
+    block_start = program_id * blocks_per_program
+    block_end = tl.minimum(block_start + blocks_per_program, num_token_blocks)
+    for block_id in tl.range(
+        block_start,
+        block_end,
+        num_stages=num_stages,
+    ):
+        token_base = block_id * token_block
+        token_ids = token_base + token_offsets
+        position_base = tl.load(position_ptr + token_base).to(tl.int32)
+        position_ids = position_base + token_offsets
+        k_data = k_ptr + token_base * k_token_stride + head_dim - rope_dim
+        block_end_token = token_base + token_block
+
+        if block_end_token.to(tl.float32) <= N.to(tl.float32):
+            cos = _rope_load(
+                cos_sin_cache_ptr
+                + position_ids[:, None] * rope_dim
+                + cos_offsets[None, :],
+            )
+            sin = _rope_load(
+                cos_sin_cache_ptr
+                + position_ids[:, None] * rope_dim
+                + sin_offsets[None, :],
+            )
+            if num_k_heads == 1:
+                _welmv4_apply_token_block_rope_npu(
+                    k_data,
+                    token_offsets,
+                    k_token_stride,
+                    cos,
+                    sin,
+                    token_offsets == token_offsets,
+                    False,
+                    head_dim,
+                    rope_dim,
+                )
+            else:
+                for k_head_id in tl.range(0, num_k_heads, num_stages=1):
+                    _welmv4_apply_token_block_rope_npu(
+                        k_data + k_head_id * head_dim,
+                        token_offsets,
+                        k_token_stride,
+                        cos,
+                        sin,
+                        token_offsets == token_offsets,
+                        False,
+                        head_dim,
+                        rope_dim,
+                    )
+        else:
+            token_mask = token_ids.to(tl.float32) < N.to(tl.float32)
+            cos = _rope_load(
+                cos_sin_cache_ptr
+                + position_ids[:, None] * rope_dim
+                + cos_offsets[None, :],
+                mask=token_mask[:, None],
+                other=0.0,
+            )
+            sin = _rope_load(
+                cos_sin_cache_ptr
+                + position_ids[:, None] * rope_dim
+                + sin_offsets[None, :],
+                mask=token_mask[:, None],
+                other=0.0,
+            )
+            if num_k_heads == 1:
+                _welmv4_apply_token_block_rope_npu(
+                    k_data,
+                    token_offsets,
+                    k_token_stride,
+                    cos,
+                    sin,
+                    token_mask,
+                    True,
+                    head_dim,
+                    rope_dim,
+                )
+            else:
+                for k_head_id in tl.range(0, num_k_heads, num_stages=1):
+                    _welmv4_apply_token_block_rope_npu(
+                        k_data + k_head_id * head_dim,
+                        token_offsets,
+                        k_token_stride,
+                        cos,
+                        sin,
+                        token_mask,
+                        True,
+                        head_dim,
+                        rope_dim,
+                    )
+
+
+@triton.jit(do_not_specialize=["num_segment_tiles", "BS"])
+def _welmv4_inplace_rope_segmented_mirror_kernel_npu(
+    q_ptr: tl.tensor,
+    k_ptr: tl.tensor,
+    position_ptr: tl.tensor,
+    cos_sin_cache_ptr: tl.tensor,
+    last_index_ptr: tl.tensor,
+    segment_tile_starts_ptr: tl.tensor,
+    num_segment_tiles: int,
+    BS: int,
+    q_token_stride: tl.constexpr,
+    k_token_stride: tl.constexpr,
+    head_dim: tl.constexpr,
+    rope_dim: tl.constexpr,
+    token_block: tl.constexpr,
+    num_stages: tl.constexpr,
+    num_q_heads: tl.constexpr,
+    num_q_heads_blocked: tl.constexpr,
+    num_k_heads: tl.constexpr,
+):
+    """A5 multi-request mirror path with request-local contiguous K tiles."""
+    half_rope_dim: tl.constexpr = rope_dim // 2
+    token_offsets = tl.arange(0, token_block)
+    cos_offsets = tl.arange(0, half_rope_dim)
+    sin_offsets = tl.arange(half_rope_dim, rope_dim)
+    program_id = tl.program_id(0)
+    num_programs = tl.num_programs(0)
+
+    # Mirror Q contains one row per request.  Each AIV owns one consecutive
+    # request interval and obtains that row's position from last_index.
+    requests_per_program = tl.cdiv(BS, num_programs)
+    request_start = program_id * requests_per_program
+    request_end = tl.minimum(request_start + requests_per_program, BS)
+    for request_id in tl.range(request_start, request_end, num_stages=1):
+        q_source_token = tl.load(last_index_ptr + request_id).to(tl.int32)
+        q_position = tl.load(position_ptr + q_source_token).to(tl.int32)
+        q_cos = _rope_load(cos_sin_cache_ptr + q_position * rope_dim + cos_offsets)
+        q_sin = _rope_load(cos_sin_cache_ptr + q_position * rope_dim + sin_offsets)
+        q_data = q_ptr + request_id * q_token_stride + head_dim - rope_dim
+        if num_q_heads == 6:
+            _rope_npu(
+                q_data,
+                q_cos,
+                q_sin,
+                num_q_heads,
+                num_q_heads_blocked,
+                head_dim,
+                rope_dim,
+            )
+        else:
+            for q_head_base in tl.range(0, num_q_heads, 2, num_stages=1):
+                _rope_npu(
+                    q_data + q_head_base * head_dim,
+                    q_cos,
+                    q_sin,
+                    2,
+                    2,
+                    head_dim,
+                    rope_dim,
+                )
+
+    # Tile boundaries are built independently per request, so no tile crosses
+    # a position discontinuity.  Every AIV receives one consecutive tile range.
+    tiles_per_program = tl.cdiv(num_segment_tiles, num_programs)
+    tile_start_id = program_id * tiles_per_program
+    tile_end_id = tl.minimum(tile_start_id + tiles_per_program, num_segment_tiles)
+    for tile_id in tl.range(
+        tile_start_id,
+        tile_end_id,
+        num_stages=num_stages,
+    ):
+        token_base = tl.load(segment_tile_starts_ptr + tile_id).to(tl.int32)
+        token_end = tl.load(segment_tile_starts_ptr + tile_id + 1).to(tl.int32)
+        token_count = token_end - token_base
+        position_base = tl.load(position_ptr + token_base).to(tl.int32)
+        position_ids = position_base + token_offsets
+        k_data = k_ptr + token_base * k_token_stride + head_dim - rope_dim
+
+        if token_count.to(tl.float32) >= token_block:
+            cos = _rope_load(
+                cos_sin_cache_ptr
+                + position_ids[:, None] * rope_dim
+                + cos_offsets[None, :],
+            )
+            sin = _rope_load(
+                cos_sin_cache_ptr
+                + position_ids[:, None] * rope_dim
+                + sin_offsets[None, :],
+            )
+            if num_k_heads == 1:
+                _welmv4_apply_token_block_rope_npu(
+                    k_data,
+                    token_offsets,
+                    k_token_stride,
+                    cos,
+                    sin,
+                    token_offsets == token_offsets,
+                    False,
+                    head_dim,
+                    rope_dim,
+                )
+            else:
+                for k_head_id in tl.range(0, num_k_heads, num_stages=1):
+                    _welmv4_apply_token_block_rope_npu(
+                        k_data + k_head_id * head_dim,
+                        token_offsets,
+                        k_token_stride,
+                        cos,
+                        sin,
+                        token_offsets == token_offsets,
+                        False,
+                        head_dim,
+                        rope_dim,
+                    )
+        else:
+            token_mask = token_offsets.to(tl.float32) < token_count.to(tl.float32)
+            cos = _rope_load(
+                cos_sin_cache_ptr
+                + position_ids[:, None] * rope_dim
+                + cos_offsets[None, :],
+                mask=token_mask[:, None],
+                other=0.0,
+            )
+            sin = _rope_load(
+                cos_sin_cache_ptr
+                + position_ids[:, None] * rope_dim
+                + sin_offsets[None, :],
+                mask=token_mask[:, None],
+                other=0.0,
+            )
+            if num_k_heads == 1:
+                _welmv4_apply_token_block_rope_npu(
+                    k_data,
+                    token_offsets,
+                    k_token_stride,
+                    cos,
+                    sin,
+                    token_mask,
+                    True,
+                    head_dim,
+                    rope_dim,
+                )
+            else:
+                for k_head_id in tl.range(0, num_k_heads, num_stages=1):
+                    _welmv4_apply_token_block_rope_npu(
+                        k_data + k_head_id * head_dim,
+                        token_offsets,
+                        k_token_stride,
+                        cos,
+                        sin,
+                        token_mask,
+                        True,
+                        head_dim,
+                        rope_dim,
+                    )
+
+
+@triton.jit(do_not_specialize=["num_tasks", "N"])
+def _welmv4_inplace_rope_head_parallel_prefill_kernel_npu(
+    q_ptr: tl.tensor,
+    k_ptr: tl.tensor,
+    position_ptr: tl.tensor,
+    cos_sin_cache_ptr: tl.tensor,
+    segment_tile_starts_ptr: tl.tensor,
+    num_tasks: int,
+    N: int,
+    q_token_stride: tl.constexpr,
+    k_token_stride: tl.constexpr,
+    head_dim: tl.constexpr,
+    rope_dim: tl.constexpr,
+    token_block: tl.constexpr,
+    masked: tl.constexpr,
+    position_mode: tl.constexpr,
+    num_q_heads: tl.constexpr,
+    num_k_heads: tl.constexpr,
+):
+    """DP-attention prefill with vectorized adjacent-head groups as tasks."""
+    half_rope_dim: tl.constexpr = rope_dim // 2
+    q_heads_per_group: tl.constexpr = 2 if num_q_heads == 6 else 4
+    k_heads_per_group: tl.constexpr = 1 if num_k_heads == 1 else 2
+    num_q_head_groups: tl.constexpr = num_q_heads // q_heads_per_group
+    num_k_head_groups: tl.constexpr = num_k_heads // k_heads_per_group
+    num_head_groups: tl.constexpr = num_k_head_groups + num_q_head_groups
+    token_offsets = tl.arange(0, token_block)
+    cos_offsets = tl.arange(0, half_rope_dim)
+    sin_offsets = tl.arange(half_rope_dim, rope_dim)
+
+    tasks_per_program = tl.cdiv(num_tasks, tl.num_programs(0))
+    task_start = tl.program_id(0) * tasks_per_program
+    task_end = tl.minimum(task_start + tasks_per_program, num_tasks)
+    for task_id in tl.range(task_start, task_end, num_stages=1):
+        task_id_i32 = task_id.to(tl.int32)
+        tile_id = task_id_i32 // num_head_groups
+        head_group_id = task_id_i32 - tile_id * num_head_groups
+        if position_mode == 2:
+            token_base = tl.load(segment_tile_starts_ptr + tile_id).to(tl.int32)
+            token_end = tl.load(segment_tile_starts_ptr + tile_id + 1).to(tl.int32)
+            token_mask = token_offsets.to(tl.float32) < (token_end - token_base).to(
+                tl.float32
+            )
+        else:
+            token_base = tile_id * token_block
+            token_mask = (token_base + token_offsets).to(tl.float32) < N.to(tl.float32)
+
+        if position_mode == 0:
+            position_ids = tl.load(
+                position_ptr + token_base + token_offsets,
+                mask=token_mask,
+                other=0,
+            ).to(tl.int32)
+        else:
+            position_base = tl.load(position_ptr + token_base).to(tl.int32)
+            position_ids = position_base + token_offsets
+
+        if masked:
+            cos = _rope_load(
+                cos_sin_cache_ptr
+                + position_ids[:, None] * rope_dim
+                + cos_offsets[None, :],
+                mask=token_mask[:, None],
+                other=0.0,
+            )
+            sin = _rope_load(
+                cos_sin_cache_ptr
+                + position_ids[:, None] * rope_dim
+                + sin_offsets[None, :],
+                mask=token_mask[:, None],
+                other=0.0,
+            )
+        else:
+            cos = _rope_load(
+                cos_sin_cache_ptr
+                + position_ids[:, None] * rope_dim
+                + cos_offsets[None, :],
+            )
+            sin = _rope_load(
+                cos_sin_cache_ptr
+                + position_ids[:, None] * rope_dim
+                + sin_offsets[None, :],
+            )
+        if position_mode == 0:
+            tl.extra.cann.extension.compile_hint(cos, "mayDiscretememaccess")
+            tl.extra.cann.extension.compile_hint(sin, "mayDiscretememaccess")
+
+        if head_group_id.to(tl.float32) < num_k_head_groups:
+            k_head_base = head_group_id * k_heads_per_group
+            k_data = (
+                k_ptr
+                + token_base * k_token_stride
+                + k_head_base * head_dim
+                + head_dim
+                - rope_dim
+            )
+            if k_heads_per_group == 1:
+                _welmv4_apply_token_block_rope_npu(
+                    k_data,
+                    token_offsets,
+                    k_token_stride,
+                    cos,
+                    sin,
+                    token_mask,
+                    masked,
+                    head_dim,
+                    rope_dim,
+                )
+            elif masked:
+                _welmv4_apply_masked_token_head_block_rope_npu(
+                    k_data,
+                    token_offsets,
+                    k_token_stride,
+                    cos,
+                    sin,
+                    token_mask,
+                    k_heads_per_group,
+                    head_dim,
+                    rope_dim,
+                )
+            else:
+                _welmv4_apply_token_head_block_rope_npu(
+                    k_data,
+                    token_offsets,
+                    k_token_stride,
+                    cos,
+                    sin,
+                    k_heads_per_group,
+                    head_dim,
+                    rope_dim,
+                )
+        else:
+            q_head_base = (head_group_id - num_k_head_groups) * q_heads_per_group
+            q_data = (
+                q_ptr
+                + token_base * q_token_stride
+                + q_head_base * head_dim
+                + head_dim
+                - rope_dim
+            )
+            if masked:
+                _welmv4_apply_masked_token_head_block_rope_npu(
+                    q_data,
+                    token_offsets,
+                    q_token_stride,
+                    cos,
+                    sin,
+                    token_mask,
+                    q_heads_per_group,
+                    head_dim,
+                    rope_dim,
+                )
+            else:
+                _welmv4_apply_token_head_block_rope_npu(
+                    q_data,
+                    token_offsets,
+                    q_token_stride,
+                    cos,
+                    sin,
+                    q_heads_per_group,
+                    head_dim,
+                    rope_dim,
+                )
+
+
+@triton.jit(
+    do_not_specialize=[
+        "num_q_tasks",
+        "num_tasks",
+        "N",
+    ]
+)
+def _welmv4_inplace_rope_head_parallel_mirror_kernel_npu(
+    q_ptr: tl.tensor,
+    k_ptr: tl.tensor,
+    position_ptr: tl.tensor,
+    cos_sin_cache_ptr: tl.tensor,
+    last_index_ptr: tl.tensor,
+    segment_tile_starts_ptr: tl.tensor,
+    num_q_tasks: int,
+    num_tasks: int,
+    N: int,
+    q_token_stride: tl.constexpr,
+    k_token_stride: tl.constexpr,
+    head_dim: tl.constexpr,
+    rope_dim: tl.constexpr,
+    token_block: tl.constexpr,
+    segmented: tl.constexpr,
+    masked: tl.constexpr,
+    num_q_heads: tl.constexpr,
+    num_k_heads: tl.constexpr,
+):
+    """DP-attention mirror RoPE with Q groups and K tiles as AIV tasks."""
+    half_rope_dim: tl.constexpr = rope_dim // 2
+    num_q_head_groups: tl.constexpr = num_q_heads // 2
+    token_offsets = tl.arange(0, token_block)
+    cos_offsets = tl.arange(0, half_rope_dim)
+    sin_offsets = tl.arange(half_rope_dim, rope_dim)
+
+    tasks_per_program = tl.cdiv(num_tasks, tl.num_programs(0))
+    task_start = tl.program_id(0) * tasks_per_program
+    task_end = tl.minimum(task_start + tasks_per_program, num_tasks)
+    for task_id in tl.range(task_start, task_end, num_stages=1):
+        task_id_i32 = task_id.to(tl.int32)
+        if task_id_i32.to(tl.float32) < num_q_tasks.to(tl.float32):
+            request_id = task_id_i32 // num_q_head_groups
+            q_head_group = task_id_i32 - request_id * num_q_head_groups
+            q_source_token = tl.load(last_index_ptr + request_id).to(tl.int32)
+            q_position = tl.load(position_ptr + q_source_token).to(tl.int32)
+            q_cos = _rope_load(cos_sin_cache_ptr + q_position * rope_dim + cos_offsets)
+            q_sin = _rope_load(cos_sin_cache_ptr + q_position * rope_dim + sin_offsets)
+            q_data = (
+                q_ptr
+                + request_id * q_token_stride
+                + q_head_group * 2 * head_dim
+                + head_dim
+                - rope_dim
+            )
+            _rope_npu(q_data, q_cos, q_sin, 2, 2, head_dim, rope_dim)
+        else:
+            k_task_id = task_id_i32 - num_q_tasks.to(tl.int32)
+            tile_id = k_task_id // num_k_heads
+            k_head_id = k_task_id - tile_id * num_k_heads
+            if segmented:
+                token_base = tl.load(segment_tile_starts_ptr + tile_id).to(tl.int32)
+                token_end = tl.load(segment_tile_starts_ptr + tile_id + 1).to(tl.int32)
+                token_mask = token_offsets.to(tl.float32) < (token_end - token_base).to(
+                    tl.float32
+                )
+            else:
+                token_base = tile_id * token_block
+                token_mask = (token_base + token_offsets).to(tl.float32) < N.to(
+                    tl.float32
+                )
+
+            position_base = tl.load(position_ptr + token_base).to(tl.int32)
+            position_ids = position_base + token_offsets
+            if masked:
+                cos = _rope_load(
+                    cos_sin_cache_ptr
+                    + position_ids[:, None] * rope_dim
+                    + cos_offsets[None, :],
+                    mask=token_mask[:, None],
+                    other=0.0,
+                )
+                sin = _rope_load(
+                    cos_sin_cache_ptr
+                    + position_ids[:, None] * rope_dim
+                    + sin_offsets[None, :],
+                    mask=token_mask[:, None],
+                    other=0.0,
+                )
+            else:
+                cos = _rope_load(
+                    cos_sin_cache_ptr
+                    + position_ids[:, None] * rope_dim
+                    + cos_offsets[None, :],
+                )
+                sin = _rope_load(
+                    cos_sin_cache_ptr
+                    + position_ids[:, None] * rope_dim
+                    + sin_offsets[None, :],
+                )
+            k_data = (
+                k_ptr
+                + token_base * k_token_stride
+                + k_head_id * head_dim
+                + head_dim
+                - rope_dim
+            )
+            _welmv4_apply_token_block_rope_npu(
+                k_data,
+                token_offsets,
+                k_token_stride,
+                cos,
+                sin,
+                token_mask,
+                masked,
+                head_dim,
+                rope_dim,
+            )
+
+
+def welmv4_inplace_rope_npu(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    positions: torch.Tensor,
+    cos_sin_cache: torch.Tensor,
+    last_index: torch.Tensor = None,
+    head_dim: int = 128,
+    rope_dim: int = 64,
+    num_stages: int = 4,
+    positions_are_contiguous: bool = False,
+    segment_tile_starts: Optional[torch.Tensor] = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """对 Q/K 就地应用尾部 RoPE。
+
+    Args:
+        query: (N, num_q_heads, head_dim)
+        key:   (N, num_k_heads, head_dim)
+        positions: (N,) int32
+        cos_sin_cache: (max_pos, rope_dim) float32, 前半 cos 后半 sin
+        last_index: (BS,) int32 或 None; KV-mirror 模式 Q 的源 token 索引
+        head_dim, rope_dim: 维度参数
+        num_stages: tl.range 软件流水线阶段数
+        positions_are_contiguous: Host 已确认 positions 属于单请求、非
+            speculative extend 的连续位置序列；仅用于选择专用 kernel
+        segment_tile_starts: 多请求普通 prefill/mirror 的 64-token tile
+            起点和末尾哨兵；长度相关参数保持运行时值，不参与 JIT 特化
+
+    Returns:
+        (query, key) 就地修改后返回
+    """
+    N = positions.shape[0]
+    num_q_heads = query.shape[1]
+    num_k_heads = key.shape[1]
+    BS = last_index.numel() if last_index is not None else 0
+    supports_optimized_head_layout = (
+        (num_q_heads == 6 and num_k_heads == 1)
+        or (num_q_heads == 12 and num_k_heads == 1)
+        or (num_q_heads == 24 and num_k_heads == 2)
+    )
+    use_contiguous_mirror = (
+        last_index is not None
+        and supports_optimized_head_layout
+        and head_dim == 256
+        and rope_dim == 64
+        and BS == 1
+        and N >= _WELMV4_ROPE_PREFILL_ALL_M_THRESHOLD
+        and positions_are_contiguous
+        and query.shape[0] == 1
+        and key.shape[0] == N
+    )
+    use_segmented_mirror = (
+        last_index is not None
+        and supports_optimized_head_layout
+        and head_dim == 256
+        and rope_dim == 64
+        and BS > 1
+        and query.shape[0] == BS
+        and key.shape[0] == N
+        and segment_tile_starts is not None
+        and segment_tile_starts.ndim == 1
+        and segment_tile_starts.dtype == torch.int32
+        and segment_tile_starts.device == positions.device
+        and segment_tile_starts.numel() > 1
+    )
+    supports_blocked_prefill = (
+        last_index is None
+        and supports_optimized_head_layout
+        and head_dim == 256
+        and rope_dim == 64
+    )
+    use_blocked_prefill = supports_blocked_prefill and (
+        N >= _WELMV4_ROPE_PREFILL_ALL_M_THRESHOLD
+        or (
+            N >= _WELMV4_ROPE_PREFILL_EXACT64_THRESHOLD
+            and N % _WELMV4_ROPE_PREFILL_TOKEN_BLOCK == 0
+        )
+    )
+    use_segmented_prefill = (
+        use_blocked_prefill
+        and not positions_are_contiguous
+        and segment_tile_starts is not None
+        and segment_tile_starts.ndim == 1
+        and segment_tile_starts.dtype == torch.int32
+        and segment_tile_starts.device == positions.device
+        and segment_tile_starts.numel() > 1
+        and query.shape[0] == N
+        and key.shape[0] == N
+    )
+    use_head_parallel = num_q_heads != 6
+    # A short ragged DP4 prefill can expose fewer 64-token segment tiles than
+    # half of the physical vector cores.  In that regime the segmented kernel
+    # serializes all 24 Q heads inside each tile, while the head-parallel path
+    # repeats arbitrary-position cos/sin loads.  Keep the production generic
+    # kernel for this severely underfilled grid; otherwise retain the
+    # segmented path to share cos/sin across heads for longer prefill.
+    if (
+        use_segmented_prefill
+        and num_q_heads == 24
+        and num_k_heads == 2
+        and 2 * (segment_tile_starts.numel() - 1) <= _get_num_sms()
+    ):
+        use_segmented_prefill = False
+        use_blocked_prefill = False
+    # Mirror task mapping is intentionally unchanged: its dedicated kernel
+    # still maps each Q task to a 2-head group.
+    num_q_head_groups = num_q_heads // 2
+    num_prefill_token_blocks = triton.cdiv(N, _WELMV4_ROPE_PREFILL_TOKEN_BLOCK)
+    # Once token tiles already provide at least four waves per vector core,
+    # extra head-parallel tasks no longer improve occupancy.  Prefer the
+    # all-head path there so every token tile loads cos/sin only once.
+    use_shared_cache_contiguous_prefill = (
+        use_blocked_prefill
+        and positions_are_contiguous
+        and use_head_parallel
+        and num_prefill_token_blocks >= 4 * _get_num_sms()
+    )
+    if (
+        use_contiguous_mirror
+        and use_head_parallel
+        and N % _WELMV4_ROPE_PREFILL_TOKEN_BLOCK == 0
+    ):
+        num_token_blocks = triton.cdiv(N, _WELMV4_ROPE_PREFILL_TOKEN_BLOCK)
+        num_q_tasks = BS * num_q_head_groups
+        num_tasks = num_q_tasks + num_token_blocks * num_k_heads
+        num_sms = min(num_tasks, _get_num_sms())
+        _welmv4_inplace_rope_head_parallel_mirror_kernel_npu[(num_sms,)](
+            query,
+            key,
+            positions,
+            cos_sin_cache,
+            last_index,
+            None,
+            num_q_tasks,
+            num_tasks,
+            N,
+            query.stride(0),
+            key.stride(0),
+            head_dim,
+            rope_dim,
+            _WELMV4_ROPE_PREFILL_TOKEN_BLOCK,
+            False,
+            N % _WELMV4_ROPE_PREFILL_TOKEN_BLOCK != 0,
+            num_q_heads,
+            num_k_heads,
+            multibuffer=True,
+        )
+    elif (
+        use_blocked_prefill
+        and not use_segmented_prefill
+        and use_head_parallel
+        and not use_shared_cache_contiguous_prefill
+        and N % _WELMV4_ROPE_PREFILL_TOKEN_BLOCK == 0
+    ):
+        prefill_masked = N % _WELMV4_ROPE_PREFILL_TOKEN_BLOCK != 0
+        num_token_blocks = num_prefill_token_blocks
+        q_heads_per_group = 4
+        k_heads_per_group = 1 if num_k_heads == 1 else 2
+        num_prefill_q_head_groups = num_q_heads // q_heads_per_group
+        num_prefill_k_head_groups = num_k_heads // k_heads_per_group
+        num_head_groups = num_prefill_q_head_groups + num_prefill_k_head_groups
+        num_tasks = num_token_blocks * num_head_groups
+        num_sms = min(num_tasks, _get_num_sms())
+        position_mode = 1 if positions_are_contiguous else 0
+        _welmv4_inplace_rope_head_parallel_prefill_kernel_npu[(num_sms,)](
+            query,
+            key,
+            positions,
+            cos_sin_cache,
+            None,
+            num_tasks,
+            N,
+            query.stride(0),
+            key.stride(0),
+            head_dim,
+            rope_dim,
+            _WELMV4_ROPE_PREFILL_TOKEN_BLOCK,
+            prefill_masked,
+            position_mode,
+            num_q_heads,
+            num_k_heads,
+            multibuffer=True,
+        )
+    elif use_contiguous_mirror:
+        num_token_blocks = num_prefill_token_blocks
+        num_sms = min(num_token_blocks, _get_num_sms())
+        _welmv4_inplace_rope_contiguous_mirror_kernel_npu[(num_sms,)](
+            query,
+            key,
+            positions,
+            cos_sin_cache,
+            last_index,
+            num_token_blocks,
+            N,
+            query.stride(0),
+            key.stride(0),
+            head_dim,
+            rope_dim,
+            _WELMV4_ROPE_PREFILL_TOKEN_BLOCK,
+            _WELMV4_ROPE_PREFILL_NUM_STAGES,
+            num_q_heads,
+            triton.next_power_of_2(num_q_heads),
+            num_k_heads,
+            multibuffer=True,
+        )
+    elif use_segmented_mirror:
+        num_segment_tiles = segment_tile_starts.numel() - 1
+        num_sms = min(
+            max(num_segment_tiles, BS),
+            _get_num_sms(),
+        )
+        _welmv4_inplace_rope_segmented_mirror_kernel_npu[(num_sms,)](
+            query,
+            key,
+            positions,
+            cos_sin_cache,
+            last_index,
+            segment_tile_starts,
+            num_segment_tiles,
+            BS,
+            query.stride(0),
+            key.stride(0),
+            head_dim,
+            rope_dim,
+            _WELMV4_ROPE_PREFILL_TOKEN_BLOCK,
+            _WELMV4_ROPE_PREFILL_NUM_STAGES,
+            num_q_heads,
+            triton.next_power_of_2(num_q_heads),
+            num_k_heads,
+            multibuffer=not use_head_parallel,
+        )
+    elif use_segmented_prefill:
+        num_segment_tiles = segment_tile_starts.numel() - 1
+        num_sms = min(
+            num_segment_tiles,
+            _get_num_sms(multiplier=_WELMV4_ROPE_PROGRAMS_PER_VECTOR_CORE),
+        )
+        _welmv4_inplace_rope_segmented_prefill_kernel_npu[(num_sms,)](
+            query,
+            key,
+            positions,
+            cos_sin_cache,
+            segment_tile_starts,
+            num_segment_tiles,
+            N,
+            query.stride(0),
+            key.stride(0),
+            head_dim,
+            rope_dim,
+            _WELMV4_ROPE_PREFILL_TOKEN_BLOCK,
+            _WELMV4_ROPE_PREFILL_NUM_STAGES,
+            num_q_heads,
+            num_k_heads,
+            multibuffer=True,
+        )
+    elif use_blocked_prefill:
+        prefill_masked = (
+            use_shared_cache_contiguous_prefill
+            or N % _WELMV4_ROPE_PREFILL_TOKEN_BLOCK != 0
+        )
+        num_token_blocks = num_prefill_token_blocks
+        num_sms = min(
+            num_token_blocks,
+            _get_num_sms(multiplier=_WELMV4_ROPE_PROGRAMS_PER_VECTOR_CORE),
+        )
+        prefill_kernel = (
+            _welmv4_inplace_rope_contiguous_prefill_kernel_npu
+            if positions_are_contiguous
+            else _welmv4_inplace_rope_prefill_kernel_npu
+        )
+        prefill_kernel[(num_sms,)](
+            query,
+            key,
+            positions,
+            cos_sin_cache,
+            num_token_blocks,
+            N,
+            query.stride(0),
+            key.stride(0),
+            head_dim,
+            rope_dim,
+            _WELMV4_ROPE_PREFILL_TOKEN_BLOCK,
+            prefill_masked,
+            _WELMV4_ROPE_PREFILL_NUM_STAGES,
+            num_q_heads,
+            num_k_heads,
+            multibuffer=True,
+        )
+    else:
+        num_sms = min(N, _get_num_sms(multiplier=8))
+        _welmv4_inplace_rope_kernel_npu[(num_sms,)](
+            query,
+            key,
+            positions,
+            cos_sin_cache,
+            last_index,
+            N,
+            BS,
+            query.stride(0),
+            key.stride(0),
+            head_dim,
+            rope_dim,
+            num_stages,
+            num_q_heads,
+            num_k_heads,
+            triton.next_power_of_2(num_q_heads),
+            triton.next_power_of_2(num_k_heads),
+        )
+    return query, key

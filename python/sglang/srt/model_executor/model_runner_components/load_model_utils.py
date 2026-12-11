@@ -386,13 +386,32 @@ def load_model_with_memory_saver(
     # Remove monkey_patch when linear.py quant remove dependencies with vllm
     monkey_patch_vllm_parallel_state()
 
+    if device == "npu" and get_exec().moe.moe_ascend_ops_config:
+        from sglang.srt.layers.moe import get_moe_a2a_backend, get_moe_ascend_ops_config
+
+        ops = get_moe_ascend_ops_config()
+        architectures = model_config.hf_config.architectures or ()
+        if (
+            (ops.decode in ("allreduce", "allgather") or ops.mirror is not None)
+            and get_moe_a2a_backend().is_ascend_ops()
+            and "WeLMV4MoeForCausalLM" not in architectures
+        ):
+            raise ValueError(
+                "--moe-ascend-ops-config decode=allreduce/allgather and the "
+                f"mirror field require WeLMV4MoeForCausalLM, got {architectures}"
+            )
+
     if not is_draft_worker:
         architectures = model_config.hf_config.architectures or []
         is_qwen4_exp = "Qwen4ExpForConditionalGeneration" in architectures
         ple_offload_embedding = get_exec().offload.ple_offload_embedding
-        if ple_offload_embedding and not is_qwen4_exp:
+        if ple_offload_embedding and not (
+            is_qwen4_exp
+            or (device == "npu" and "WeLMV4MoeForCausalLM" in architectures)
+        ):
             raise ValueError(
-                "--ple-offload-embedding only supports Qwen4ExpForConditionalGeneration"
+                "--ple-offload-embedding supports Qwen4ExpForConditionalGeneration "
+                "and WeLMV4MoeForCausalLM on Ascend"
             )
         if is_qwen4_exp:
             model_config.hf_text_config.ple_offload_embedding = ple_offload_embedding

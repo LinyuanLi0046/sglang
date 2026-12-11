@@ -1,0 +1,685 @@
+"""WeLMv4 GQA projection, norm, RoPE and KV-cache preparation on NPU."""
+
+from __future__ import annotations
+
+from functools import lru_cache
+from typing import TYPE_CHECKING, Any, Optional, Tuple
+
+import torch
+import torch.nn.functional as F
+import torch_npu
+from sglang.kernels.welm_kernels_npu.norm import mmq_style_k_rms_norm
+from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
+from sglang.srt.model_executor.forward_context import get_attn_backend
+from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.runtime_context import get_parallel
+
+if TYPE_CHECKING:
+    from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+    from sglang.srt.models.welmv4 import WelmAttention
+
+
+QkvResult = Tuple[torch.Tensor, torch.Tensor, torch.Tensor, bool]
+
+
+@lru_cache(None)
+def _get_welm_fused_qkv_program(
+    device, qkv_width, num_slots, max_pos, positions_contiguous
+):
+    from sglang.kernels.welm_kernels_npu.fused_qkv_proj_norm_rope_cache import (
+        compile_aot,
+    )
+
+    return compile_aot(
+        qkv_width,
+        num_slots,
+        max_pos,
+        return_v=True,
+        positions_contiguous=positions_contiguous,
+    )
+
+
+@lru_cache(None)
+def _get_welm_fused_qkv_mx_program(
+    device, qkv_width, num_slots, max_pos, positions_contiguous
+):
+    from sglang.kernels.welm_kernels_npu.fused_qkv_proj_norm_rope_cache_mx import (
+        compile_aot_mx,
+    )
+
+    return compile_aot_mx(
+        qkv_width,
+        num_slots,
+        max_pos,
+        return_v=True,
+        positions_contiguous=positions_contiguous,
+    )
+
+
+_WELMV4_FUSED_QKV_DECODE_PROGRAMS = {}
+
+
+def _get_welm_fused_qkv_decode_program(
+    device: Any,
+    attn_tp_size: int,
+    num_tokens: int,
+    has_mirror: bool,
+    num_slots: int,
+    max_pos: int,
+    *,
+    mirror_input_strides: Optional[Tuple[Tuple[int, int], Tuple[int, int]]] = None,
+) -> Any:
+    # M is the physical input size (B*D for Verify), not the live request count.
+    # Programs share geometry across layers; weights and activations stay inputs.
+    key = (
+        device,
+        attn_tp_size,
+        num_tokens,
+        has_mirror,
+        num_slots,
+        max_pos,
+        mirror_input_strides,
+    )
+    program = _WELMV4_FUSED_QKV_DECODE_PROGRAMS.get(key)
+    if program is None:
+        if torch.npu.is_current_stream_capturing():
+            # Ordinary graph warmup prepares/loads every captured shape.
+            return None
+        from cannbotdsl.ops.info import get_platform_info
+        from sglang.kernels.welm_kernels_npu.decode_qkv import compile_qkv
+
+        info = get_platform_info(stream=torch.npu.current_stream(device))
+        if not info.available or info.cube_core_num < 1:
+            raise RuntimeError("WeLM fused QKV requires the DSL NPU core budget")
+        program = compile_qkv(
+            num_slots,
+            max_pos,
+            tp_size=attn_tp_size,
+            has_mirror=has_mirror,
+            static_m=num_tokens,
+            max_blocks=int(info.cube_core_num),
+            mirror_consumer=mirror_input_strides is not None,
+            mirror_k_stride=(
+                None if mirror_input_strides is None else mirror_input_strides[0]
+            ),
+            mirror_v_stride=(
+                None if mirror_input_strides is None else mirror_input_strides[1]
+            ),
+        )
+        _WELMV4_FUSED_QKV_DECODE_PROGRAMS[key] = program
+    return program
+
+
+def _fused_qkv_supported(
+    attention: "WelmAttention", hidden_states: torch.Tensor
+) -> bool:
+    tp = attention.fused_qkv_attn_tp_size
+    return (
+        attention.fused_qkv
+        and tp in (1, 2, 4)
+        and attention.hidden_size == 2048
+        and attention.head_dim == 256
+        and attention.qk_rope_head_dim == 64
+        and attention.q_norm is None
+        and attention.k_norm is not None
+        and attention.q_size == (24 // tp) * 256
+        and attention.kv_size == max(1, 2 // tp) * 256
+        and attention.qkv_proj.bias is None
+        and hidden_states.dtype == torch.bfloat16
+        and attention.rotary_emb.cos_sin_cache.dtype == torch.float32
+        and attention.k_norm.weight.dtype == torch.bfloat16
+    )
+
+
+def _static_decode_supported(attention: "WelmAttention") -> bool:
+    return (
+        isinstance(attention.qkv_proj.quant_method, UnquantizedLinearMethod)
+        and attention.rotary_emb.is_neox_style
+    )
+
+
+def _get_kv_cache_and_slots(attention: "WelmAttention"):
+    backend = get_attn_backend()
+    k_cache, v_cache = backend.kv_layers.read(attention.attn.layer_id).kv()
+    forward_metadata = backend.forward_metadata
+    slot_mapping = (
+        forward_metadata.swa_out_cache_loc
+        if backend._is_swa_layer(attention.attn)
+        else forward_metadata.full_out_cache_loc_int64
+    )
+    return k_cache, v_cache, slot_mapping
+
+
+def _static_decode_abi_supported(
+    hidden_states: torch.Tensor,
+    positions: torch.Tensor,
+    slot_mapping: Optional[torch.Tensor],
+) -> bool:
+    num_tokens = hidden_states.shape[0]
+    if (
+        hidden_states.shape != (num_tokens, 2048)
+        or not hidden_states.is_contiguous()
+        or torch_npu.get_npu_format(hidden_states) != 2
+    ):
+        return False
+    return all(
+        tensor is not None
+        and tensor.shape == (num_tokens,)
+        and tensor.device == hidden_states.device
+        and tensor.dtype in (torch.int32, torch.int64)
+        and tensor.is_contiguous()
+        for tensor in (positions, slot_mapping)
+    )
+
+
+def _dynamic_abi_supported(
+    hidden_states: torch.Tensor,
+    positions: torch.Tensor,
+    slot_mapping: Optional[torch.Tensor],
+) -> bool:
+    num_tokens = hidden_states.shape[0]
+    return (
+        hidden_states.shape == (num_tokens, 2048)
+        and positions.shape == (num_tokens,)
+        and slot_mapping is not None
+        and slot_mapping.shape == (num_tokens,)
+    )
+
+
+def _forward_fallback_npu(
+    attention: "WelmAttention",
+    positions: torch.Tensor,
+    hidden_states: torch.Tensor,
+    forward_batch: "ForwardBatch",
+    mirror_kv,
+    tail,
+    mirror_input: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+) -> QkvResult:
+    if mirror_input is not None:
+        k, v = mirror_input
+        q = (
+            attention.qkv_proj(hidden_states)[0]
+            if attention.is_mx
+            else F.linear(
+                hidden_states, attention.qkv_proj_weight, attention.qkv_proj_bias
+            )
+        )
+    elif attention.mirror_consumer is None:
+        q, k, v = attention.qkv_proj(hidden_states)[0].split(
+            [attention.q_size, attention.kv_size, attention.kv_size], -1
+        )
+    else:
+        packed = (
+            attention.qkv_proj(hidden_states)[0]
+            if attention.is_mx
+            else F.linear(
+                hidden_states, attention.qkv_proj_weight, attention.qkv_proj_bias
+            )
+        )
+        q, k, v, raw_k, raw_v = packed.split(
+            [attention.q_size] + [attention.kv_size] * 4, -1
+        )
+        mirror_kv[attention.layer_id] = (raw_k, raw_v)
+
+    if attention.q_norm is not None:
+        q = attention.q_norm(
+            q.reshape(-1, attention.num_heads, attention.head_dim)
+        )[0]
+    q = q.contiguous()
+    if attention.k_norm is not None:
+        k = mmq_style_k_rms_norm(
+            k.reshape(-1, attention.num_kv_heads, attention.head_dim).contiguous(),
+            attention.k_norm.weight,
+            attention.k_norm.eps,
+        )
+    forward_metadata = get_attn_backend().forward_metadata
+    q, k = attention.rotary_emb.forward_npu(
+        positions,
+        q,
+        k,
+        last_index=tail,
+        positions_are_contiguous=forward_batch.batch_size == 1
+        and forward_batch.forward_mode.is_extend_without_speculative()
+        and positions.numel() == forward_metadata.real_tokens,
+        segment_tile_starts=forward_metadata.segment_tile_starts,
+    )
+    return q, k, v, False
+
+
+def _forward_static_decode_npu(
+    attention: "WelmAttention",
+    positions: torch.Tensor,
+    hidden_states: torch.Tensor,
+    forward_batch: "ForwardBatch",
+    mirror_kv,
+    tail,
+) -> QkvResult:
+    num_tokens = hidden_states.shape[0]
+    has_mirror = attention.mirror_consumer is not None
+    weight = (
+        attention.qkv_proj_weight if has_mirror else attention.qkv_proj.weight
+    ).data
+    expected_weight_shape = (
+        attention.q_size + (4 if has_mirror else 2) * attention.kv_size,
+        2048,
+    )
+    k_cache, v_cache, slot_mapping = _get_kv_cache_and_slots(attention)
+    if (
+        weight.shape != expected_weight_shape
+        or (has_mirror and attention.qkv_proj_bias is not None)
+        or not _static_decode_abi_supported(hidden_states, positions, slot_mapping)
+    ):
+        return _forward_fallback_npu(
+            attention, positions, hidden_states, forward_batch, mirror_kv, tail
+        )
+
+    gamma = attention.k_norm.weight.data.view(1, attention.head_dim)
+    cos_sin_cache = attention.rotary_emb.cos_sin_cache
+    # A TP1 physical slot contains both KV heads, never two token slots.
+    k_cache = k_cache.view(-1, attention.kv_size)
+    v_cache = v_cache.view(-1, attention.kv_size)
+    program = _get_welm_fused_qkv_decode_program(
+        hidden_states.device,
+        attention.fused_qkv_attn_tp_size,
+        num_tokens,
+        has_mirror,
+        k_cache.shape[0],
+        cos_sin_cache.shape[0],
+    )
+    if program is None:
+        return _forward_fallback_npu(
+            attention, positions, hidden_states, forward_batch, mirror_kv, tail
+        )
+
+    q = hidden_states.new_empty((num_tokens, attention.q_size))
+    k = hidden_states.new_empty((num_tokens, attention.kv_size))
+    v = hidden_states.new_empty((num_tokens, attention.kv_size))
+    mirror_rows = num_tokens if has_mirror else 1
+    raw_k = hidden_states.new_empty((mirror_rows, attention.kv_size))
+    raw_v = hidden_states.new_empty((mirror_rows, attention.kv_size))
+    program(
+        hidden_states,
+        weight,
+        gamma,
+        positions.to(torch.int64),
+        cos_sin_cache,
+        slot_mapping.to(torch.int64),
+        q,
+        k,
+        v,
+        raw_k,
+        raw_v,
+        k_cache,
+        v_cache,
+        float(attention.k_norm.eps),
+    )
+    if has_mirror:
+        mirror_kv[attention.layer_id] = (raw_k, raw_v)
+    return q, k, v, True
+
+
+def _forward_mirror_decode_npu(
+    attention: "WelmAttention",
+    positions: torch.Tensor,
+    hidden_states: torch.Tensor,
+    forward_batch: "ForwardBatch",
+    mirror_kv,
+    tail,
+    mirror_input: Tuple[torch.Tensor, torch.Tensor],
+) -> QkvResult:
+    raw_k, raw_v = mirror_input
+    num_tokens = hidden_states.shape[0]
+    weight = attention.qkv_proj_weight.data
+    k_cache, v_cache, slot_mapping = _get_kv_cache_and_slots(attention)
+    # Fused sources produce packed rows; unfused sources produce split views.
+    # Specialize their actual row strides without copying either form.
+    if (
+        weight.shape != (attention.q_size, 2048)
+        or not _static_decode_abi_supported(hidden_states, positions, slot_mapping)
+        or any(
+            tensor.shape != (num_tokens, attention.kv_size)
+            or tensor.dtype != torch.bfloat16
+            or tensor.device != hidden_states.device
+            or tensor.stride(-1) != 1
+            or tensor.stride(0) < attention.kv_size
+            or torch_npu.get_npu_format(tensor) != 2
+            for tensor in mirror_input
+        )
+    ):
+        return _forward_fallback_npu(
+            attention,
+            positions,
+            hidden_states,
+            forward_batch,
+            mirror_kv,
+            tail,
+            mirror_input,
+        )
+
+    gamma = attention.k_norm.weight.data.view(1, attention.head_dim)
+    cos_sin_cache = attention.rotary_emb.cos_sin_cache
+    k_cache = k_cache.view(-1, attention.kv_size)
+    v_cache = v_cache.view(-1, attention.kv_size)
+    program = _get_welm_fused_qkv_decode_program(
+        hidden_states.device,
+        attention.fused_qkv_attn_tp_size,
+        num_tokens,
+        False,
+        k_cache.shape[0],
+        cos_sin_cache.shape[0],
+        mirror_input_strides=(tuple(raw_k.stride()), tuple(raw_v.stride())),
+    )
+    if program is None:
+        return _forward_fallback_npu(
+            attention,
+            positions,
+            hidden_states,
+            forward_batch,
+            mirror_kv,
+            tail,
+            mirror_input,
+        )
+
+    q = hidden_states.new_empty((num_tokens, attention.q_size))
+    k = hidden_states.new_empty((num_tokens, attention.kv_size))
+    v = hidden_states.new_empty((num_tokens, attention.kv_size))
+    program(
+        hidden_states,
+        weight,
+        gamma,
+        positions.to(torch.int64),
+        cos_sin_cache,
+        slot_mapping.to(torch.int64),
+        q,
+        k,
+        v,
+        raw_k,
+        raw_v,
+        k_cache,
+        v_cache,
+        float(attention.k_norm.eps),
+    )
+    return q, k, v, True
+
+
+def _forward_dynamic_bf16_npu(
+    attention: "WelmAttention",
+    positions: torch.Tensor,
+    hidden_states: torch.Tensor,
+    forward_batch: "ForwardBatch",
+    mirror_kv,
+    tail,
+    positions_contiguous: bool,
+) -> QkvResult:
+    num_tokens = hidden_states.shape[0]
+    has_mirror = attention.mirror_consumer is not None
+    weight = (
+        attention.qkv_proj_weight if has_mirror else attention.qkv_proj.weight
+    ).data
+    k_cache, v_cache, slot_mapping = _get_kv_cache_and_slots(attention)
+    if not _dynamic_abi_supported(hidden_states, positions, slot_mapping):
+        return _forward_fallback_npu(
+            attention, positions, hidden_states, forward_batch, mirror_kv, tail
+        )
+
+    gamma = attention.k_norm.weight.data.view(1, attention.head_dim)
+    cos_sin_cache = attention.rotary_emb.cos_sin_cache
+    k_cache = k_cache.view(-1, attention.head_dim)
+    v_cache = v_cache.view(-1, attention.head_dim)
+    program = _get_welm_fused_qkv_program(
+        hidden_states.device,
+        weight.shape[0],
+        k_cache.shape[0],
+        cos_sin_cache.shape[0],
+        positions_contiguous,
+    )
+    q = hidden_states.new_empty((num_tokens, attention.q_size))
+    k = hidden_states.new_empty((num_tokens, attention.kv_size))
+    v = hidden_states.new_empty((num_tokens, attention.kv_size))
+    mirror_rows = num_tokens if has_mirror else 1
+    raw_k = hidden_states.new_empty((mirror_rows, attention.kv_size))
+    raw_v = hidden_states.new_empty((mirror_rows, attention.kv_size))
+    program(
+        hidden_states,
+        weight,
+        gamma,
+        positions.to(torch.int64),
+        cos_sin_cache,
+        slot_mapping.to(torch.int64),
+        q,
+        k,
+        v,
+        raw_k,
+        raw_v,
+        k_cache,
+        v_cache,
+        float(attention.k_norm.eps),
+    )
+    if has_mirror:
+        mirror_kv[attention.layer_id] = (raw_k, raw_v)
+    return q, k, v, True
+
+
+def _forward_mxfp8_npu(
+    attention: "WelmAttention",
+    positions: torch.Tensor,
+    hidden_states: torch.Tensor,
+    forward_batch: "ForwardBatch",
+    mirror_kv,
+    tail,
+    positions_contiguous: bool,
+) -> QkvResult:
+    num_tokens = hidden_states.shape[0]
+    k_cache, v_cache, slot_mapping = _get_kv_cache_and_slots(attention)
+    if not _dynamic_abi_supported(hidden_states, positions, slot_mapping):
+        return _forward_fallback_npu(
+            attention, positions, hidden_states, forward_batch, mirror_kv, tail
+        )
+
+    has_mirror = getattr(attention, "_kv_mirror_mxfp8_source_projection", False)
+    # Weight postprocessing stores transpose views. Undo those views, then
+    # reinterpret bytes without copying or modifying the fallback weights.
+    weight = attention.qkv_proj.weight.data.transpose(0, 1).view(torch.int8)
+    weight_scale = attention.qkv_proj.weight_scale_inv.data.transpose(0, 1).view(
+        torch.int8
+    )
+    gamma = attention.k_norm.weight.data.view(1, attention.head_dim)
+    cos_sin_cache = attention.rotary_emb.cos_sin_cache
+    k_cache = k_cache.view(-1, attention.head_dim)
+    v_cache = v_cache.view(-1, attention.head_dim)
+    program = _get_welm_fused_qkv_mx_program(
+        hidden_states.device,
+        weight.shape[0],
+        k_cache.shape[0],
+        cos_sin_cache.shape[0],
+        positions_contiguous,
+    )
+    quantized_x, x_scale = torch.ops.npu.npu_dynamic_mx_quant(
+        hidden_states, dst_type=torch.float8_e4m3fn
+    )
+    output_kwargs = dict(device=hidden_states.device, dtype=hidden_states.dtype)
+    q = torch.empty((num_tokens, attention.q_size), **output_kwargs)
+    k = torch.empty((num_tokens, attention.kv_size), **output_kwargs)
+    v = torch.empty((num_tokens, attention.kv_size), **output_kwargs)
+    mirror_rows = num_tokens if has_mirror else 1
+    raw_k = torch.empty((mirror_rows, attention.kv_size), **output_kwargs)
+    raw_v = torch.empty((mirror_rows, attention.kv_size), **output_kwargs)
+    program(
+        quantized_x.view(torch.int8),
+        x_scale.view(torch.int8),
+        weight,
+        weight_scale,
+        gamma,
+        positions.to(torch.int64),
+        cos_sin_cache,
+        slot_mapping.to(torch.int64),
+        q,
+        k,
+        v,
+        raw_k,
+        raw_v,
+        k_cache,
+        v_cache,
+        float(attention.k_norm.eps),
+    )
+    if has_mirror:
+        mirror_kv[attention.layer_id] = (raw_k, raw_v)
+    return q, k, v, True
+
+
+def _forward_decode_npu(
+    attention: "WelmAttention",
+    positions: torch.Tensor,
+    hidden_states: torch.Tensor,
+    forward_batch: "ForwardBatch",
+    mirror_kv,
+    tail,
+) -> QkvResult:
+    tp = attention.fused_qkv_attn_tp_size
+    if hidden_states.shape[0] == 0 or not _fused_qkv_supported(
+        attention, hidden_states
+    ):
+        return _forward_fallback_npu(
+            attention, positions, hidden_states, forward_batch, mirror_kv, tail
+        )
+    if attention.is_mx:
+        if tp != 4:
+            return _forward_fallback_npu(
+                attention, positions, hidden_states, forward_batch, mirror_kv, tail
+            )
+        return _forward_mxfp8_npu(
+            attention,
+            positions,
+            hidden_states,
+            forward_batch,
+            mirror_kv,
+            tail,
+            False,
+        )
+    if tp in (1, 2):
+        if not _static_decode_supported(attention):
+            return _forward_fallback_npu(
+                attention, positions, hidden_states, forward_batch, mirror_kv, tail
+            )
+        return _forward_static_decode_npu(
+            attention, positions, hidden_states, forward_batch, mirror_kv, tail
+        )
+    return _forward_dynamic_bf16_npu(
+        attention,
+        positions,
+        hidden_states,
+        forward_batch,
+        mirror_kv,
+        tail,
+        False,
+    )
+
+
+def _forward_mirror_npu(
+    attention: "WelmAttention",
+    positions: torch.Tensor,
+    hidden_states: torch.Tensor,
+    forward_batch: "ForwardBatch",
+    mirror_kv,
+    tail,
+) -> QkvResult:
+    mirror_input = mirror_kv.pop(attention.mirror_source)
+    if (
+        hidden_states.shape[0] == 0
+        or not forward_batch.forward_mode.is_decode()
+        or attention.is_mx
+        or not _fused_qkv_supported(attention, hidden_states)
+        or not _static_decode_supported(attention)
+        or attention.qkv_proj_bias is not None
+    ):
+        return _forward_fallback_npu(
+            attention,
+            positions,
+            hidden_states,
+            forward_batch,
+            mirror_kv,
+            tail,
+            mirror_input,
+        )
+    return _forward_mirror_decode_npu(
+        attention,
+        positions,
+        hidden_states,
+        forward_batch,
+        mirror_kv,
+        tail,
+        mirror_input,
+    )
+
+
+def _forward_prefill_npu(
+    attention: "WelmAttention",
+    positions: torch.Tensor,
+    hidden_states: torch.Tensor,
+    forward_batch: "ForwardBatch",
+    mirror_kv,
+    tail,
+) -> QkvResult:
+    mode = forward_batch.forward_mode
+    if (
+        hidden_states.shape[0] == 0
+        or not _fused_qkv_supported(attention, hidden_states)
+        or attention.fused_qkv_attn_tp_size != 4
+        or get_parallel().attn_dp_enabled
+        or mode not in (ForwardMode.EXTEND, ForwardMode.MIXED)
+    ):
+        return _forward_fallback_npu(
+            attention, positions, hidden_states, forward_batch, mirror_kv, tail
+        )
+
+    num_tokens = hidden_states.shape[0]
+    # EP Mirror padding need not extrapolate past the RoPE table: its outputs
+    # are ignored and its KV writes use the dummy slot. Use per-row positions
+    # whenever that extrapolation would exceed the table.
+    positions_contiguous = (
+        mode == ForwardMode.EXTEND
+        and forward_batch.batch_size == 1
+        and forward_batch.extend_prefix_lens_cpu[0] + num_tokens
+        <= attention.rotary_emb.cos_sin_cache.shape[0]
+    )
+    if attention.is_mx:
+        return _forward_mxfp8_npu(
+            attention,
+            positions,
+            hidden_states,
+            forward_batch,
+            mirror_kv,
+            tail,
+            positions_contiguous,
+        )
+    return _forward_dynamic_bf16_npu(
+        attention,
+        positions,
+        hidden_states,
+        forward_batch,
+        mirror_kv,
+        tail,
+        positions_contiguous,
+    )
+
+
+def forward_gqa_prepare_npu(
+    attention: "WelmAttention",
+    positions: torch.Tensor,
+    hidden_states: torch.Tensor,
+    forward_batch: "ForwardBatch",
+    mirror_kv,
+    tail,
+) -> QkvResult:
+    """Return Q/K/V and whether the fused program already wrote KV cache."""
+    if attention.mirror_source is not None:
+        return _forward_mirror_npu(
+            attention, positions, hidden_states, forward_batch, mirror_kv, tail
+        )
+    if forward_batch.forward_mode.is_decode():
+        return _forward_decode_npu(
+            attention, positions, hidden_states, forward_batch, mirror_kv, tail
+        )
+    return _forward_prefill_npu(
+        attention, positions, hidden_states, forward_batch, mirror_kv, tail
+    )

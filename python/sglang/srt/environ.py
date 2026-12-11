@@ -951,6 +951,7 @@ class Envs:
     # ===================================================================
     # Tool calling and native web search
     # ===================================================================
+    SGLANG_ENABLE_WELM_SERVICE_PATCH = EnvBool(False)
     SGLANG_FORWARD_UNKNOWN_TOOLS = EnvBool(False)
     # Native web search (Exa). EXA_API_KEY is the vendor BYOK credential
     # (kept as-is, not renamed to SGLANG_*); the SGLANG_EXA_* knobs tune the
@@ -1383,6 +1384,8 @@ class Envs:
     # explicitly for performance after validating workload accuracy.
     SGLANG_NPU_ARCH35_REQUANT_BLOCK_FP8 = EnvBool(False)
     SGLANG_NPU_USE_MULTI_STREAM = EnvBool(False)
+    # WeLM QKV/router weight prefetch for decode and Mirror layers.
+    SGLANG_NPU_WELMV4_WEIGHT_PREFETCH = EnvBool(False)
     # Kimi-K3 attention-TP shared experts: overlap AG / MLP / RS with the
     # routed front / DeepEP dispatch / routed GEMMs, respectively.
     SGLANG_NPU_FINE_GRAINED_MOE_DUAL_STREAM = EnvBool(False)

@@ -639,7 +639,9 @@ class WelmMoE(nn.Module):
         if hidden.shape[0]:
             logits = torch.mm(hidden, self.router_weight_t, out_dtype=torch.float32)
             if overlap_shared:
-                shared = process_shared_expert(hidden, self._forward_shared_expert)
+                # Keep this main-stream copy alive until the shared stream rejoins.
+                shared_input = hidden.clone()
+                shared = process_shared_expert(shared_input, self._forward_shared_expert)
         topk = self.topk(hidden, logits)
         if self.ep and mode in ("allreduce", "low_latency", "allgather"):
             from sglang.srt.runtime_context import get_forward

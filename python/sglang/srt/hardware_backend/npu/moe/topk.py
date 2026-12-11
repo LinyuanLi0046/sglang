@@ -224,16 +224,20 @@ def _finalize_topk_npu(
     _zero_topk_weights_padded_region(topk_weights, num_token_non_padded)
     recorder_ids = routed_ids
     if num_token_non_padded is not None:
-        rows = torch.arange(topk_ids.shape[0], device=topk_ids.device)
-        if get_exec().moe.expert_distribution_recorder_mode is not None:
-            recorder_ids = routed_ids.masked_fill(
-                (rows >= num_token_non_padded)[:, None], -1
-            )
-        if (
+        recorder_enabled = get_exec().moe.expert_distribution_recorder_mode is not None
+        need_mask = (
             get_forward().is_extend_in_batch
             and get_moe_a2a_backend().is_ascend_ops()
             and get_moe_ascend_ops_config().prefill != "alltoallv"
-        ):
-            topk_ids.masked_fill_((rows >= num_token_non_padded)[:, None], -1)
+        )
+        if recorder_enabled or need_mask:
+            padding_mask = (
+                torch.arange(topk_ids.shape[0], device=topk_ids.device)
+                >= num_token_non_padded
+            )[:, None]
+            if recorder_enabled:
+                recorder_ids = routed_ids.masked_fill(padding_mask, -1)
+            if need_mask:
+                topk_ids.masked_fill_(padding_mask, -1)
     get_global_expert_distribution_recorder().on_select_experts(topk_ids=recorder_ids)
     return StandardTopKOutput(topk_weights, topk_ids, router_logits)

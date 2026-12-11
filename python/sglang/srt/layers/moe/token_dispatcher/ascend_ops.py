@@ -276,7 +276,7 @@ class AscendOpsDispatcher(BaseDispatcher):
             return self._dispatch_allgather(
                 hidden_states, topk_weights, topk_ids, self.tp_group
             )
-        if is_prefill:
+        if transport == "alltoallv":
             return self._dispatch_alltoallv(
                 hidden_states, topk_weights, topk_ids, self.tp_group
             )

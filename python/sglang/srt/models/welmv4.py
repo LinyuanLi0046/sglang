@@ -844,6 +844,7 @@ class WelmModel(nn.Module):
     def __init__(self, config, quant_config, prefix):
         super().__init__()
         self.config = config
+        self.enable_weight_prefetch = envs.SGLANG_NPU_WELMV4_WEIGHT_PREFETCH.get()
         self.parallel = parallel = get_parallel()
         if parallel.attn_cp_size != 1:
             raise ValueError(
@@ -1141,7 +1142,9 @@ class WelmModel(nn.Module):
         tail = None
         for layer in self.layers:
             mirror = layer.layer_id >= self.first_mirror
-            prefetch = rows > 0 and (not group_extend or mirror)
+            prefetch = (
+                self.enable_weight_prefetch and rows > 0 and (not group_extend or mirror)
+            )
             if prefetch:
                 prepare_weight_cache(hidden, layer.self_attn.get_qkv_prefetch_weights())
             hidden, residual = layer.prepare_attention(hidden, residual)

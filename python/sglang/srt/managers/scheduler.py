@@ -1583,20 +1583,6 @@ class Scheduler(
         self.is_mixed_chunk = (
             self.chunked_prefill_size is not None and get_schedule().enable_mixed_chunk
         )
-        model = (
-            getattr(self.tp_worker.model_runner.model, "model", None)
-            if _is_npu
-            else None
-        )
-        if (
-            self.is_mixed_chunk
-            and hasattr(model, "supports_mirror_prefill")
-            and not model.supports_mirror_prefill(self.tp_worker.model_runner)
-        ):
-            logger.warning(
-                "Disabling WeLM mixed chunk for this parallel or model configuration."
-            )
-            self.is_mixed_chunk = False
 
     def maybe_init_dynamic_chunk_sizer(self) -> None:
         """Profile a PP prefill latency model that sizes chunks per stage."""

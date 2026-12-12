@@ -1064,7 +1064,7 @@ class WelmModel(nn.Module):
         self.norm = WelmV4FusedRMSNorm(config.hidden_size, config.rms_norm_eps)
 
     def supports_mirror_prefill(self, runner):
-        """Execution profiles supported by mixed chunks and two-graph prefill."""
+        """Whether this runner supports WeLM two-graph prefill."""
         p = self.parallel
         moe_backend = get_moe_a2a_backend()
         return (

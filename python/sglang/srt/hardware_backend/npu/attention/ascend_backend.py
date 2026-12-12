@@ -400,6 +400,7 @@ class AscendAttnBackend(AttentionBackend):
             from sglang.srt.layers.radix_attention import RadixAttention
 
             self.use_flash_attn = True
+            self.supports_prefill_cuda_graph_max_context_size = True
             # Native Flash reads the device lengths on every graph replay.
             self.needs_cpu_seq_lens = False
             self.flash_attn = flash_attn
@@ -1082,12 +1083,12 @@ class AscendAttnBackend(AttentionBackend):
         """Create the metadata object for one forward pass."""
         return ForwardMetadata()
 
-    def _new_flash_attn_decode_metadata(
-        self, bs: int, context: int
+    def _new_flash_attn_metadata(
+        self, bs: int, context: int, num_slots: Optional[int] = None
     ) -> ForwardMetadata:
         pages = (context + self.page_size - 1) // self.page_size
         table = torch.empty((bs, pages), dtype=torch.int32, device=self.device)
-        slots = torch.empty(bs, dtype=torch.int64, device=self.device)
+        slots = torch.empty(bs if num_slots is None else num_slots, dtype=torch.int64, device=self.device)
         used = torch.empty(bs, dtype=torch.int32, device=self.device)
         return ForwardMetadata(
             block_tables=table,
@@ -1097,8 +1098,10 @@ class AscendAttnBackend(AttentionBackend):
             seqused_q=used,
             seq_lens=torch.empty_like(used),
             cu_seqlens_q=torch.arange(bs + 1, dtype=torch.int32, device=self.device),
-            scatter_full=torch.empty_like(used),
-            scatter_swa=torch.empty_like(used) if self.is_hybrid_swa else None,
+            scatter_full=torch.empty_like(slots, dtype=torch.int32),
+            scatter_swa=torch.empty_like(slots, dtype=torch.int32)
+            if self.is_hybrid_swa
+            else None,
             real_tokens=bs,
         )
 
@@ -1117,10 +1120,12 @@ class AscendAttnBackend(AttentionBackend):
         self.forward_metadata = forward_metadata
 
     def _prepare_flash_attn_graph_schedules(
-        self, forward_metadata: ForwardMetadata
+        self, forward_metadata: ForwardMetadata, geometries=None
     ):
         """Refresh capture-bound schedules from the current device lengths."""
-        for geometry in self.flash_attn_graph_geometries:
+        if geometries is None:
+            geometries = self.flash_attn_graph_geometries
+        for geometry in geometries:
             window = geometry[-1]
             args = dict(
                 cu_seqlens_q=forward_metadata.cu_seqlens_q,
@@ -1184,7 +1189,7 @@ class AscendAttnBackend(AttentionBackend):
         context = max(1, min(context, self.req_to_token.shape[1]))
         if fb.forward_mode.is_decode_or_idle():
             self._update_flash_attn_decode_metadata(
-                fb, self._new_flash_attn_decode_metadata(bs, context)
+                fb, self._new_flash_attn_metadata(bs, context)
             )
             return
         if fb.forward_mode not in (ForwardMode.EXTEND, ForwardMode.MIXED):
@@ -1305,7 +1310,7 @@ class AscendAttnBackend(AttentionBackend):
 
     def init_cuda_graph_state(self, max_bs: int, max_num_tokens: int):
         if self.use_flash_attn:
-            self.flash_attn_graph_storage = self._new_flash_attn_decode_metadata(
+            self.flash_attn_graph_storage = self._new_flash_attn_metadata(
                 max_bs, self.req_to_token.shape[1]
             )
             return
@@ -2660,6 +2665,35 @@ class AscendAttnBackend(AttentionBackend):
             return gathered.split([self.kv_lora_rank, self.qk_rope_head_dim], dim=-1)
         return kv_cached, k_rope_cached
 
+    def _flash_kv_cache(self, layer):
+        key, value = self.kv_layers.read(layer.layer_id).kv()
+        return (
+            key.view(-1, self.page_size, layer.tp_k_head_num, layer.qk_head_dim),
+            value.view(-1, self.page_size, layer.tp_v_head_num, layer.v_head_dim),
+        )
+
+    def _write_flash_kv(self, k, v, key, value, window_pool, use_scatter_pa):
+        md = self.forward_metadata
+        slots = md.scatter_swa if window_pool else md.scatter_full
+        n = slots.numel()
+        if not n:
+            return
+        key_rows = k[:n].reshape(n, *key.shape[-2:]).contiguous()
+        value_rows = v[:n].reshape(n, *value.shape[-2:]).contiguous()
+        if use_scatter_pa:
+            # Norm ScatterPaKvCache skips -1 padding slots.
+            torch_npu.npu_scatter_pa_kv_cache(
+                key_rows, value_rows, key, value, slots, cache_mode="Norm"
+            )
+        else:
+            indices = slots.contiguous().view(-1, 1)
+            scatter_nd_update_(key.view(-1, *key.shape[-2:]), indices, key_rows)
+            scatter_nd_update_(value.view(-1, *value.shape[-2:]), indices, value_rows)
+
+    def write_welm_prefill_kv(self, layer, k, v):
+        key, value = self._flash_kv_cache(layer)
+        self._write_flash_kv(k, v, key, value, self._is_swa_layer(layer), True)
+
     def _forward_flash_attn(
         self,
         q,
@@ -2672,49 +2706,10 @@ class AscendAttnBackend(AttentionBackend):
         use_scatter_pa=True,
     ):
         forward_metadata = self.forward_metadata
-        key, value = self.kv_layers.read(layer.layer_id).kv()
-        key = key.view(-1, self.page_size, layer.tp_k_head_num, layer.qk_head_dim)
-        value = value.view(-1, self.page_size, layer.tp_v_head_num, layer.v_head_dim)
+        key, value = self._flash_kv_cache(layer)
         window_pool = self._is_swa_layer(layer)
         if save_kv_cache:
-            slots = (
-                forward_metadata.scatter_swa
-                if window_pool
-                else forward_metadata.scatter_full
-            )
-            n = slots.numel()
-            if n:
-                key_rows = (
-                    k[:n]
-                    .reshape(n, layer.tp_k_head_num, layer.qk_head_dim)
-                    .contiguous()
-                )
-                value_rows = (
-                    v[:n]
-                    .reshape(n, layer.tp_v_head_num, layer.v_head_dim)
-                    .contiguous()
-                )
-                if use_scatter_pa:
-                    torch_npu.npu_scatter_pa_kv_cache(
-                        key_rows,
-                        value_rows,
-                        key,
-                        value,
-                        slots,
-                        cache_mode="Norm",
-                    )
-                else:
-                    loc_indices = slots.contiguous().view(-1, 1)
-                    scatter_nd_update_(
-                        key.view(-1, layer.tp_k_head_num, layer.qk_head_dim),
-                        loc_indices,
-                        key_rows,
-                    )
-                    scatter_nd_update_(
-                        value.view(-1, layer.tp_v_head_num, layer.v_head_dim),
-                        loc_indices,
-                        value_rows,
-                    )
+            self._write_flash_kv(k, v, key, value, window_pool, use_scatter_pa)
         if mirror_prefill:
             if forward_metadata.mirror_q is None:
                 forward_metadata.mirror_q = (
@@ -2814,7 +2809,8 @@ class AscendAttnBackend(AttentionBackend):
                 save_kv_cache,
                 sinks,
                 mirror_prefill,
-                use_scatter_pa=forward_batch.forward_mode.is_target_verify(),
+                use_scatter_pa=forward_batch.forward_mode.is_target_verify()
+                or self.forward_metadata.schedule_buffers is not None,
             )
         if is_mla_preprocess_enabled() and self.use_mla:
             # DSA callers set save_kv_cache based on whether preprocessing was used.

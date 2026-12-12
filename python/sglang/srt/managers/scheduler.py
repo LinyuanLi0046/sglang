@@ -1583,6 +1583,21 @@ class Scheduler(
         self.is_mixed_chunk = (
             self.chunked_prefill_size is not None and get_schedule().enable_mixed_chunk
         )
+        model = (
+            getattr(self.tp_worker.model_runner.model, "model", None)
+            if _is_npu
+            else None
+        )
+        self._welm_prefill = hasattr(model, "supports_mirror_prefill")
+        if (
+            self._welm_prefill
+            and self.is_mixed_chunk
+            and not model.supports_mirror_prefill(self.tp_worker.model_runner)
+        ):
+            logger.warning(
+                "Disabling WeLM mixed chunk for this parallel or model configuration."
+            )
+            self.is_mixed_chunk = False
 
     def maybe_init_dynamic_chunk_sizer(self) -> None:
         """Profile a PP prefill latency model that sizes chunks per stage."""
@@ -2467,7 +2482,19 @@ class Scheduler(
             if batch:
                 batch_result = self.run_batch(batch)
                 # Fence result processing behind this forward's shared reads.
-                self._apply_war_barrier()
+                if (
+                    self._welm_prefill
+                    and not self._war_barrier_enabled
+                    and batch.forward_mode.is_extend_without_speculative()
+                    and (
+                        batch.forward_mode.is_mixed() or batch_result.can_run_cuda_graph
+                    )
+                ):
+                    # Both bodies and the sampled OE update must finish before
+                    # the other stream can reuse a request row or KV page.
+                    self.wait_for_launched_forward()
+                else:
+                    self._apply_war_barrier()
                 self.result_queue.append((batch.copy(), batch_result))
             else:
                 self._sched_idled = True

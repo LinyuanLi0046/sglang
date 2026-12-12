@@ -76,6 +76,8 @@ if is_npu():
     )
     from sglang.srt.hardware_backend.npu.modules.welm_attention_gqa_preprocess import (
         forward_gqa_prepare_npu,
+        prepare_mirror_query,
+        write_mirror_kv,
     )
     from sglang.srt.hardware_backend.npu.utils import (
         process_shared_expert,
@@ -516,9 +518,15 @@ class WelmAttention(nn.Module):
         return self.qkv_proj.weight
 
     def forward(self, hidden, positions, batch, mirror_kv, tail):
-        q, k, v, kv_cache_written = forward_gqa_prepare_npu(
-            self, positions, hidden, batch, mirror_kv, tail
-        )
+        if mirror_kv is None:
+            # Graph two reads the consumer KV written by graph one.
+            q = prepare_mirror_query(self, positions, hidden)
+            k = v = None
+            kv_cache_written = True
+        else:
+            q, k, v, kv_cache_written = forward_gqa_prepare_npu(
+                self, positions, hidden, batch, mirror_kv, tail
+            )
         # Mirror layers can have B query rows and T KV rows. The ordinary
         # RadixAttention padding wrapper assumes identical leading dimensions.
         out = get_attn_backend().forward(
@@ -529,7 +537,7 @@ class WelmAttention(nn.Module):
             batch,
             save_kv_cache=not kv_cache_written,
             sinks=self.attn_sink,
-            mirror_prefill=tail is not None,
+            mirror_prefill=tail is not None or mirror_kv is None,
         )
         gate = self.gate_proj(hidden)[0].unsqueeze(-1)
         inplace_sigmoid_mul_npu(gate, out.view(-1, self.num_heads, self.head_dim))
@@ -1055,7 +1063,44 @@ class WelmModel(nn.Module):
         )
         self.norm = WelmV4FusedRMSNorm(config.hidden_size, config.rms_norm_eps)
 
-    def embed(self, ids, forward_batch, input_embeds):
+    def supports_mirror_prefill(self, runner):
+        """Execution profiles supported by mixed chunks and two-graph prefill."""
+        p = self.parallel
+        moe_backend = get_moe_a2a_backend()
+        return (
+            self.has_mirror_tail
+            and getattr(runner.attn_backend, "use_flash_attn", False)
+            and runner.dtype == torch.bfloat16
+            and runner.kv_cache_dtype == torch.bfloat16
+            and p.pp_size == p.attn_cp_size == p.attn_dcp_size == 1
+            and runner.spec_algorithm.is_none()
+            and (moe_backend.is_none() or moe_backend.is_ascend_ops())
+            and runner.lora_manager is None
+            and not runner.server_args.enable_two_batch_overlap
+        )
+
+    def prefill_oe_ids(
+        self, ids, batch: ForwardBatch, requests, max_req_len, output=None
+    ):
+        from sglang.kernels.welm_kernels_npu.oe_lookup import (
+            welmv4_oe_hash_prefill_4way_npu,
+        )
+
+        info = batch.ngram_embedding_info
+        return welmv4_oe_hash_prefill_4way_npu(
+            ids,
+            info.token_table,
+            batch.req_pool_indices[:requests],
+            batch.extend_start_loc[:requests],
+            info.req_lens[:requests],
+            info.column_starts[:requests],
+            max_req_len=max_req_len,
+            output=output,
+            vocab_size=self.config.vocab_size,
+            oe_vocab_sizes=self.oe_vocab_sizes,
+        )
+
+    def embed(self, ids, forward_batch, input_embeds, oe_ids=None):
         hidden = self.embed_tokens(ids) if input_embeds is None else input_embeds
         if (
             not self.oe_vocab_sizes
@@ -1066,9 +1111,12 @@ class WelmModel(nn.Module):
         from sglang.kernels.welm_kernels_npu.oe_lookup import (
             welm_oe_hash_lookup_npu,
             welm_oe_lookup_npu,
-            welmv4_oe_hash_prefill_4way_npu,
         )
 
+        if oe_ids is not None:
+            out = hidden.new_empty((ids.numel(), 2048))
+            welm_oe_lookup_npu(oe_ids, self.oe_tables, self.oe_shards, out)
+            return self._combine_oe(hidden, out)
         info = forward_batch.ngram_embedding_info
         if info is None:
             raise ValueError(
@@ -1084,8 +1132,7 @@ class WelmModel(nn.Module):
         requests = min(info.req_lens.numel(), forward_batch.req_pool_indices.numel(), n)
         if forward_batch._original_batch_size is not None:
             requests = min(requests, forward_batch._original_batch_size)
-        req_ids = forward_batch.req_pool_indices[:requests]
-        cols = info.column_starts[:requests]
+        # Decode fuses hashing with lookup. Prefill hashes by request segment.
         if forward_batch.forward_mode.is_decode():
             n = requests
         out = hidden.new_empty((n, 2048))
@@ -1093,8 +1140,8 @@ class WelmModel(nn.Module):
             welm_oe_hash_lookup_npu(
                 ids[:n],
                 info.token_table,
-                req_ids,
-                cols,
+                forward_batch.req_pool_indices[:requests],
+                info.column_starts[:requests],
                 self.oe_tables,
                 self.oe_shards,
                 out,
@@ -1102,31 +1149,41 @@ class WelmModel(nn.Module):
                 oe_vocab_sizes=self.oe_vocab_sizes,
             )
         else:
-            hashed = welmv4_oe_hash_prefill_4way_npu(
+            hashed = self.prefill_oe_ids(
                 ids[:n],
-                info.token_table,
-                req_ids,
-                forward_batch.extend_start_loc[:requests],
-                info.req_lens[:requests],
-                cols,
-                max_req_len=max(forward_batch.extend_seq_lens_cpu, default=0),
-                vocab_size=self.config.vocab_size,
-                oe_vocab_sizes=self.oe_vocab_sizes,
+                forward_batch,
+                requests,
+                max(forward_batch.extend_seq_lens_cpu, default=0),
             )
             welm_oe_lookup_npu(hashed, self.oe_tables, self.oe_shards, out)
-        if self.parallel.attn_tp_size > 1:
-            out = self.parallel.attn_tp_group.all_reduce(out)
-        result = (hidden[:n] + self.oe_gate_up_proj(out)[0]) * 0.5
+        result = self._combine_oe(hidden[:n], out)
         return result if n == hidden.shape[0] else torch.cat((result, hidden[n:]))
 
-    def forward(self, ids, positions, forward_batch, input_embeds=None):
+    def _combine_oe(self, hidden, out):
+        if self.parallel.attn_tp_size > 1:
+            out = self.parallel.attn_tp_group.all_reduce(out)
+        return (hidden + self.oe_gate_up_proj(out)[0]) * 0.5
+
+    def forward(
+        self,
+        ids,
+        positions,
+        forward_batch,
+        input_embeds=None,
+        *,
+        prefill_graph=None,
+        mirror_phase=False,
+    ):
         from sglang.srt.layers.dp_attention import get_is_extend_in_batch
         from sglang.srt.runtime_context import get_forward
 
         parallel = self.parallel
         extend = forward_batch.forward_mode.is_extend_without_speculative()
+        # Capture has no scheduler vote. Both prefill graph bodies use EXTEND.
         group_extend = (
-            get_is_extend_in_batch() if parallel.attn_dp_enabled else extend
+            get_is_extend_in_batch()
+            if parallel.attn_dp_enabled and prefill_graph is None
+            else extend
         )
         row_metadata = forward_batch.welm_row_metadata
         if row_metadata is None:
@@ -1134,31 +1191,54 @@ class WelmModel(nn.Module):
                 "WeLM row metadata must be prepared before model forward"
             )
 
-        hidden = self.embed(ids, forward_batch, input_embeds)
+        if mirror_phase:
+            # The prompt already normalized and gathered the first consumer input.
+            hidden, residual, positions = prefill_graph.mirror_inputs(
+                forward_batch.batch_size
+            )
+            mirror_kv = None
+            layers = self.layers[self.first_mirror :]
+        else:
+            oe_ids = (
+                prefill_graph.oe_view(ids.numel())
+                if prefill_graph is not None
+                else None
+            )
+            hidden = self.embed(ids, forward_batch, input_embeds, oe_ids)
+            residual = None
+            mirror_kv = {}
+            layers = self.layers
         tp = parallel.attn_tp_size
         rows = hidden.shape[0]
-        can_trim = row_metadata.can_trim
-        residual = None
         previous_sharded = False
-        mirror_kv = {}
         tail = None
-        for layer in self.layers:
+        for layer in layers:
             mirror = layer.layer_id >= self.first_mirror
             prefetch = (
                 self.enable_weight_prefetch and rows > 0 and (not group_extend or mirror)
+                and (prefill_graph is None or mirror_phase)
             )
             if prefetch:
                 prepare_weight_cache(hidden, layer.self_attn.get_qkv_prefetch_weights())
-            hidden, residual = layer.prepare_attention(hidden, residual)
+            if not (mirror_phase and layer.layer_id == self.first_mirror):
+                hidden, residual = layer.prepare_attention(hidden, residual)
             if previous_sharded and rows:
                 hidden = attn_tp_gather(hidden, owned=True)[:rows]
-            contract = can_trim and layer.layer_id == self.first_mirror
-            if contract:
-                tail = forward_batch.extend_seq_lens.cumsum(0) - 1
-                hidden = hidden[tail]
+            if row_metadata.can_trim and layer.layer_id == self.first_mirror:
                 if previous_sharded:
                     residual = attn_tp_gather(residual, owned=True)[:rows]
                     previous_sharded = False
+                if prefill_graph is not None:
+                    for source, consumer in self.pairs.items():
+                        write_mirror_kv(
+                            self.layers[consumer].self_attn,
+                            positions,
+                            mirror_kv.pop(source),
+                        )
+                    prefill_graph.finish_prompt(hidden, residual, positions)
+                    return None
+                tail = forward_batch.extend_seq_lens.cumsum(0) - 1
+                hidden = hidden[tail]
                 residual = residual[tail]
                 rows = tail.numel()
             geometry = (
@@ -1273,7 +1353,7 @@ class WelmModel(nn.Module):
                 )[0]
         if previous_sharded and rows:
             hidden = attn_tp_gather(hidden, owned=True)[:rows]
-        return hidden, tail is not None
+        return hidden if mirror_phase else (hidden, tail is not None)
 
 
 class WeLMV4MoeForCausalLM(nn.Module):

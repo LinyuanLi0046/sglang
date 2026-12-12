@@ -704,6 +704,17 @@ def capture_prefill_graph(
     while not hasattr(layer_model, "layers") and hasattr(layer_model, "model"):
         layer_model = layer_model.model
 
+    if model_runner.device == "npu" and hasattr(layer_model, "supports_mirror_prefill"):
+        if (
+            prefill_backend != Backend.BREAKABLE
+            or not layer_model.supports_mirror_prefill(model_runner)
+        ):
+            log_info_on_rank0(
+                logger,
+                "WeLM prefill graphs require native Flash, a Mirror tail, breakable BF16/ModelSlim execution, and no speculation, LoRA or two-batch overlap. Using eager prefill.",
+            )
+            return result(eager_runner)
+
     if not hasattr(layer_model, "layers"):
         log_info_on_rank0(
             logger,

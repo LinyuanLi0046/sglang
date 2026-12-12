@@ -24,7 +24,7 @@ def _welmv4_u32_remainder(value, divisor: tl.constexpr):
     return value - quotient * divisor
 
 
-@triton.jit(do_not_specialize=["num_tokens", "num_token_tiles", "num_tasks"])
+@triton.jit(do_not_specialize=["num_tokens", "out_stride", "num_token_tiles", "num_tasks"])
 def _welmv4_oe_hash_prefill_4way_kernel(
     input_ids_ptr,
     token_table_ptr,
@@ -34,6 +34,7 @@ def _welmv4_oe_hash_prefill_4way_kernel(
     column_starts_ptr,
     hashed_out_ptr,
     num_tokens,
+    out_stride,
     context_len: tl.constexpr,
     num_token_tiles,
     num_tasks,
@@ -119,17 +120,17 @@ def _welmv4_oe_hash_prefill_4way_kernel(
             mask=token_mask,
         )
         tl.store(
-            hashed_out_ptr + num_tokens + flat_indices,
+            hashed_out_ptr + out_stride + flat_indices,
             _welmv4_u32_remainder(hash2, OE_V1).to(tl.int32),
             mask=token_mask,
         )
         tl.store(
-            hashed_out_ptr + 2 * num_tokens + flat_indices,
+            hashed_out_ptr + 2 * out_stride + flat_indices,
             _welmv4_u32_remainder(hash3, OE_V2).to(tl.int32),
             mask=token_mask,
         )
         tl.store(
-            hashed_out_ptr + 3 * num_tokens + flat_indices,
+            hashed_out_ptr + 3 * out_stride + flat_indices,
             _welmv4_u32_remainder(hash3, OE_V3).to(tl.int32),
             mask=token_mask,
         )
@@ -159,15 +160,17 @@ def welmv4_oe_hash_prefill_4way_npu(
     oe_vocab_sizes: Sequence[int],
     block_t: int = 512,
     output_dtype: torch.dtype = torch.int32,
+    output: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Return [4, num_tokens] IDs; dtype selection does not change hash arithmetic."""
     oe_v0, oe_v1, oe_v2, oe_v3 = _validate_welmv4_oe_vocab_sizes(oe_vocab_sizes)
     num_tokens = input_ids.numel()
-    output = torch.empty(
-        (_WELMV4_OE_BRANCHES, num_tokens),
-        dtype=output_dtype,
-        device=input_ids.device,
-    )
+    if output is None:
+        output = torch.empty(
+            (_WELMV4_OE_BRANCHES, num_tokens),
+            dtype=output_dtype,
+            device=input_ids.device,
+        )
     if num_tokens == 0:
         return output
     num_token_tiles = triton.cdiv(max_req_len, block_t)
@@ -181,6 +184,7 @@ def welmv4_oe_hash_prefill_4way_npu(
         column_starts,
         output,
         num_tokens,
+        output.stride(0),
         token_table.shape[1],
         num_token_tiles,
         num_tasks,

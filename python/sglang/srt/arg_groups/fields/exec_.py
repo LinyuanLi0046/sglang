@@ -739,7 +739,7 @@ class ExecGraph(msgspec.Struct):
     cuda_graph_config: A[
         Optional[CudaGraphConfig],
         Arg(
-            help='Per-phase CUDA graph settings as JSON, e.g. \'{"decode":{"backend":"full","max_bs":256},"prefill":{"backend":"breakable"}}\'. Allowed backends per phase: full, breakable, disabled. JSON wins over the per-phase --cuda-graph-* convenience flags and over legacy flags.',
+            help='Per-phase CUDA graph settings as JSON, e.g. \'{"decode":{"backend":"full","max_bs":256},"prefill":{"backend":"breakable"}}\'. On WeLM NPU, prefill.bs sets prompt token buckets and prefill.welm_mirror_bs sets Mirror request buckets (default [1,2,4,8]). Allowed backends per phase: full, breakable, disabled. JSON wins over the per-phase --cuda-graph-* convenience flags and over legacy flags.',
             type_parser=parse_cuda_graph_config_arg,
         ),
     ] = None

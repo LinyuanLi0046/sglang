@@ -411,6 +411,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
     _dcp_extend_active = False
     _kimi_k31_rocm_bcg = False
     _is_breakable_backend = False
+    welm_prefill_graph = None
     dllm_attention = None
 
     @property
@@ -828,6 +829,19 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                 None,
             )
 
+        if (
+            self._is_breakable_backend
+            and is_npu()
+            and getattr(self.layer_model, "has_mirror_tail", False)
+        ):
+            from sglang.srt.hardware_backend.npu.graph_runner.welm_prefill_graph import (
+                WelmPrefillGraphAdapter,
+            )
+
+            self.welm_prefill_graph = WelmPrefillGraphAdapter(
+                self, prefill_config.welm_mirror_bs
+            )
+
         # DCP extend attention reads KV through a gather buffer in attn_dcp_metadata.
         self._dcp_extend_active = get_parallel().attn_dcp_size > 1 and hasattr(
             model_runner.model, "prepare_context_parallel_metadata_for_dcp"
@@ -1024,7 +1038,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             yield
 
     @torch.no_grad()
-    def _run_forward(self, forward_batch: ForwardBatch, num_tokens: int):
+    def _run_forward(self, forward_batch: ForwardBatch, num_tokens: int, **body_kwargs):
         """Run forward inside the prefill set_tc_piecewise_forward_context.
 
         BCG path: captures only the inner layer_model.forward (transformer
@@ -1083,6 +1097,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                     positions,
                     forward_batch,
                     **kwargs,
+                    **body_kwargs,
                 )
                 return self._pack_qwen_bcg_hc_output(output)
             # tc_piecewise: compile/capture the outer model.forward path.
@@ -1496,6 +1511,9 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             forward_batch.attn_dcp_metadata = metadata
             static_forward_batch.attn_dcp_metadata = metadata
         attn_backend = self.model_runner.attn_backend
+        if self.welm_prefill_graph is not None:
+            self.welm_prefill_graph.prepare_replay(forward_batch, static_forward_batch)
+            return SharedReadEnds.UNKNOWN
         build_snapshot = False
         if self._is_full_backend:
             # Slot-padded shallow view: plan() must see exactly req_slots
@@ -1734,6 +1752,8 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         backend_can_run = self._backend_can_run_prefill_cuda_graph
         if backend_can_run is not None and not backend_can_run(forward_batch):
             return False
+        if self.welm_prefill_graph is not None:
+            return self.welm_prefill_graph.can_run(forward_batch)
         # Multi-req replay is supported by body-capture backends via the
         # layer_model.forward monkey-patch in replay(): the captured graph runs
         # the transformer stack, then the outer model.forward runs
@@ -1970,6 +1990,9 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             )
 
     def _capture_one_stream(self) -> None:
+        if self.welm_prefill_graph is not None:
+            self.welm_prefill_graph.capture()
+            return
         avail_mem = get_available_gpu_memory(
             self.model_runner.device,
             self.model_runner.gpu_id,
@@ -2547,6 +2570,8 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         full_path = self._is_full_backend
 
         def replay_layer_forward(*args, **layer_kwargs):
+            if self.welm_prefill_graph is not None:
+                return self.welm_prefill_graph.replay(forward_batch, static_forward_batch)
             prepared_ids = layer_kwargs.get("input_ids", args[0] if args else None)
             # TODO: Add general multimodal replay tests before enabling for other models.
             if self.is_dsv41_model and prepared_ids is not None:
@@ -2591,11 +2616,12 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             tail_batch.attn_tp_sequence_sharded = (
                 static_forward_batch.attn_tp_sequence_sharded
             )
+        elif self.welm_prefill_graph is not None:
+            tail_batch = self.welm_prefill_graph.tail_batch(forward_batch, static_forward_batch)
         else:
             # BCG has no request-slot padding, so static_forward_batch is
             # already the serving batch and already holds the body's verdict.
             tail_batch = static_forward_batch
-        if not full_path:
             # MTP consumes the target model's live multimodal embeddings in its
             # eager wrapper before the captured transformer body is replayed.
             tail_batch.mm_input_embeds = forward_batch.mm_input_embeds

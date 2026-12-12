@@ -358,6 +358,8 @@ class NPUMHATokenToKVPool(MHATokenToKVPool):
         v_scale: Optional[float] = None,
         layer_id_override: Optional[int] = None,
         dcp_kv_mask: Optional[torch.Tensor] = None,
+        *,
+        skip_negative_slots: Optional[bool] = None,
     ):
         loc, _, _ = unwrap_write_loc(loc_info)
         if layer_id_override is not None:
@@ -378,18 +380,25 @@ class NPUMHATokenToKVPool(MHATokenToKVPool):
             cache_k = cache_k.view(self.store_dtype)
             cache_v = cache_v.view(self.store_dtype)
 
-        # Both FIA and paged-attention buffers share the same physical layout.
-        # Opt in at pool initialization, keeping environment reads outside graph
-        # capture. Otherwise retain the original writers and their memory usage.
-        from sglang.srt.hardware_backend.npu.utils import is_npu_op_supported
+        scatter_pa = None
+        if skip_negative_slots:
+            # Native Flash uses Norm ScatterPa to skip -1 padding slots.
+            scatter_pa = torch_npu.npu_scatter_pa_kv_cache
+        elif skip_negative_slots is None and self.use_scatter_pa_kv_cache:
+            from sglang.srt.hardware_backend.npu.utils import is_npu_op_supported
 
-        use_scatter_pa = (
-            self.use_scatter_pa_kv_cache
-            and callable(getattr(torch_npu, "npu_scatter_pa_kv_cache", None))
-            and is_npu_op_supported(scatter_pa_kv_cache)
-            and self.store_dtype in (torch.float16, torch.bfloat16, torch.int8)
-        )
-        if self.use_fia or use_scatter_pa or self.is_modelslim_mxfp8:
+            if (
+                callable(getattr(torch_npu, "npu_scatter_pa_kv_cache", None))
+                and is_npu_op_supported(scatter_pa_kv_cache)
+                and self.store_dtype in (torch.float16, torch.bfloat16, torch.int8)
+            ):
+                scatter_pa = scatter_pa_kv_cache
+        if (
+            self.use_fia
+            or scatter_pa is not None
+            or skip_negative_slots is False  # Eager Flash prefill uses ScatterNd.
+            or self.is_modelslim_mxfp8
+        ):
             k_buffer_layer = self.k_buffer[layer_id - self.start_layer]
             v_buffer_layer = self.v_buffer[layer_id - self.start_layer]
             num_rows = loc.numel()
@@ -407,8 +416,8 @@ class NPUMHATokenToKVPool(MHATokenToKVPool):
                     f"v_head_dim={self.v_head_dim}."
                 )
 
-            if use_scatter_pa:
-                scatter_pa_kv_cache(
+            if scatter_pa is not None:
+                scatter_pa(
                     cache_k.contiguous().view(num_rows, self.head_num, self.head_dim),
                     cache_v.contiguous().view(num_rows, self.head_num, self.v_head_dim),
                     k_buffer_layer.view(

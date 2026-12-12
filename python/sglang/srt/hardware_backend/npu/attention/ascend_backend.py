@@ -18,7 +18,6 @@ from sgl_kernel_npu.operators.attention import (
     paged_attention,
     paged_attention_mla,
 )
-from sgl_kernel_npu.operators.mem_cache import scatter_nd_update_
 
 from sglang.srt.configs.model_config import AttentionArch, is_deepseek_dsa
 from sglang.srt.dllm.config import DllmConfig
@@ -45,6 +44,7 @@ from sglang.srt.hardware_backend.npu.dcp_extend_gather import (
     build_dcp_extend_gather_plan,
 )
 from sglang.srt.hardware_backend.npu.kv_capability import DSA_KV_QUANT_BLOCK_SIZE
+from sglang.srt.hardware_backend.npu.memory_pool_npu import NPUMHATokenToKVPool
 from sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.config import (
     get_sparse_kv_offload_mode,
     get_sparsity_driven_kv_offload_sparse_context_len,
@@ -183,6 +183,7 @@ class ForwardMetadata:
     full_out_cache_loc_int64: Optional[torch.Tensor] = None
     scatter_full: Optional[torch.Tensor] = None
     scatter_swa: Optional[torch.Tensor] = None
+    flash_write_loc: Optional[KVWriteLoc] = field(default=None, init=False)
     max_q: int = 1
     real_tokens: int = 0
     segment_tile_starts: Optional[torch.Tensor] = None
@@ -662,6 +663,28 @@ class AscendAttnBackend(AttentionBackend):
             self.is_hybrid_swa
             and layer.sliding_window_size is not None
             and layer.sliding_window_size > -1
+        )
+
+    def get_fused_kv_write_buffers(self, layer, forward_batch):
+        if not self.use_flash_attn:
+            return None
+        kv_layer = self.kv_layers.read(layer.layer_id)
+        # A fused writer bypasses set_kv_buffer; only expose the known raw layout.
+        if type(kv_layer.view) is not NPUMHATokenToKVPool:
+            return None
+        metadata = self.forward_metadata
+        slots = (
+            metadata.full_out_cache_loc_int64
+            if kv_layer.owner
+            else metadata.swa_out_cache_loc
+        )
+        if slots is None:
+            return None
+        key, value = kv_layer.kv()
+        return (
+            key.view(-1, layer.tp_k_head_num, layer.qk_head_dim),
+            value.view(-1, layer.tp_v_head_num, layer.v_head_dim),
+            slots,
         )
 
     @staticmethod
@@ -2665,34 +2688,33 @@ class AscendAttnBackend(AttentionBackend):
             return gathered.split([self.kv_lora_rank, self.qk_rope_head_dim], dim=-1)
         return kv_cached, k_rope_cached
 
-    def _flash_kv_cache(self, layer):
-        key, value = self.kv_layers.read(layer.layer_id).kv()
-        return (
-            key.view(-1, self.page_size, layer.tp_k_head_num, layer.qk_head_dim),
-            value.view(-1, self.page_size, layer.tp_v_head_num, layer.v_head_dim),
-        )
-
-    def _write_flash_kv(self, k, v, key, value, window_pool, use_scatter_pa):
+    def _write_flash_kv(self, kv_layer, layer, k, v, skip_negative_slots):
         md = self.forward_metadata
-        slots = md.scatter_swa if window_pool else md.scatter_full
-        n = slots.numel()
+        n = md.scatter_full.numel()
         if not n:
             return
-        key_rows = k[:n].reshape(n, *key.shape[-2:]).contiguous()
-        value_rows = v[:n].reshape(n, *value.shape[-2:]).contiguous()
-        if use_scatter_pa:
-            # Norm ScatterPaKvCache skips -1 padding slots.
-            torch_npu.npu_scatter_pa_kv_cache(
-                key_rows, value_rows, key, value, slots, cache_mode="Norm"
+        if md.flash_write_loc is None:
+            md.flash_write_loc = KVWriteLoc(
+                md.scatter_full,
+                window_locs=window_write_locs(self.runner_ids, md.scatter_swa),
+                physical=True,
+            )
+        k = k[:n].reshape(n, layer.tp_k_head_num, layer.qk_head_dim)
+        v = v[:n].reshape(n, layer.tp_v_head_num, layer.v_head_dim)
+        if isinstance(kv_layer.view, NPUMHATokenToKVPool):
+            kv_layer.store(
+                layer, md.flash_write_loc, k, v, skip_negative_slots=skip_negative_slots
+            )
+        elif skip_negative_slots:
+            raise NotImplementedError(
+                "WeLM Flash padded KV writes require a pool that skips -1 slots."
             )
         else:
-            indices = slots.contiguous().view(-1, 1)
-            scatter_nd_update_(key.view(-1, *key.shape[-2:]), indices, key_rows)
-            scatter_nd_update_(value.view(-1, *value.shape[-2:]), indices, value_rows)
+            kv_layer.store(layer, md.flash_write_loc, k, v)
 
     def write_welm_prefill_kv(self, layer, k, v):
-        key, value = self._flash_kv_cache(layer)
-        self._write_flash_kv(k, v, key, value, self._is_swa_layer(layer), True)
+        kv_layer = self.kv_layers.read(layer.layer_id)
+        self._write_flash_kv(kv_layer, layer, k, v, skip_negative_slots=True)
 
     def _forward_flash_attn(
         self,
@@ -2703,13 +2725,16 @@ class AscendAttnBackend(AttentionBackend):
         save_kv_cache=True,
         sinks=None,
         mirror_prefill=False,
-        use_scatter_pa=True,
+        skip_negative_slots=True,
     ):
         forward_metadata = self.forward_metadata
-        key, value = self._flash_kv_cache(layer)
+        kv_layer = self.kv_layers.read(layer.layer_id)
+        key, value = kv_layer.kv()
+        key = key.view(-1, self.page_size, layer.tp_k_head_num, layer.qk_head_dim)
+        value = value.view(-1, self.page_size, layer.tp_v_head_num, layer.v_head_dim)
         window_pool = self._is_swa_layer(layer)
         if save_kv_cache:
-            self._write_flash_kv(k, v, key, value, window_pool, use_scatter_pa)
+            self._write_flash_kv(kv_layer, layer, k, v, skip_negative_slots)
         if mirror_prefill:
             if forward_metadata.mirror_q is None:
                 forward_metadata.mirror_q = (
@@ -2809,7 +2834,7 @@ class AscendAttnBackend(AttentionBackend):
                 save_kv_cache,
                 sinks,
                 mirror_prefill,
-                use_scatter_pa=forward_batch.forward_mode.is_target_verify()
+                skip_negative_slots=forward_batch.forward_mode.is_target_verify()
                 or self.forward_metadata.schedule_buffers is not None,
             )
         if is_mla_preprocess_enabled() and self.use_mla:
@@ -5172,7 +5197,7 @@ class AscendAttnBackend(AttentionBackend):
                 save_kv_cache,
                 sinks,
                 mirror_prefill,
-                use_scatter_pa=False,
+                skip_negative_slots=False,
             )
         # A mixed batch is a varlen extend batch (decode rows are 1-token
         # extends), so reuse the extend path

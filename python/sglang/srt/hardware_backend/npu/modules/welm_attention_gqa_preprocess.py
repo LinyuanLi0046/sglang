@@ -138,16 +138,12 @@ def _static_decode_supported(attention: "WelmAttention") -> bool:
     )
 
 
-def _get_kv_cache_and_slots(attention: "WelmAttention"):
-    backend = get_attn_backend()
-    k_cache, v_cache = backend.kv_layers.read(attention.attn.layer_id).kv()
-    forward_metadata = backend.forward_metadata
-    slot_mapping = (
-        forward_metadata.swa_out_cache_loc
-        if backend._is_swa_layer(attention.attn)
-        else forward_metadata.full_out_cache_loc_int64
+def _get_kv_cache_and_slots(attention: "WelmAttention", forward_batch: "ForwardBatch"):
+    buffers = get_attn_backend().get_fused_kv_write_buffers(
+        attention.attn, forward_batch
     )
-    return k_cache, v_cache, slot_mapping
+    # A missing slot mapping takes the existing unfused path for each kernel ABI.
+    return buffers if buffers is not None else (None, None, None)
 
 
 def _static_decode_abi_supported(
@@ -293,7 +289,7 @@ def _forward_static_decode_npu(
         attention.q_size + (4 if has_mirror else 2) * attention.kv_size,
         2048,
     )
-    k_cache, v_cache, slot_mapping = _get_kv_cache_and_slots(attention)
+    k_cache, v_cache, slot_mapping = _get_kv_cache_and_slots(attention, forward_batch)
     if (
         weight.shape != expected_weight_shape
         or (has_mirror and attention.qkv_proj_bias is not None)
@@ -360,7 +356,7 @@ def _forward_mirror_decode_npu(
     raw_k, raw_v = mirror_input
     num_tokens = hidden_states.shape[0]
     weight = attention.qkv_proj_weight.data
-    k_cache, v_cache, slot_mapping = _get_kv_cache_and_slots(attention)
+    k_cache, v_cache, slot_mapping = _get_kv_cache_and_slots(attention, forward_batch)
     # Fused sources produce packed rows; unfused sources produce split views.
     # Specialize their actual row strides without copying either form.
     if (
@@ -446,7 +442,7 @@ def _forward_dynamic_bf16_npu(
     weight = (
         attention.qkv_proj_weight if has_mirror else attention.qkv_proj.weight
     ).data
-    k_cache, v_cache, slot_mapping = _get_kv_cache_and_slots(attention)
+    k_cache, v_cache, slot_mapping = _get_kv_cache_and_slots(attention, forward_batch)
     if not _dynamic_abi_supported(hidden_states, positions, slot_mapping):
         return _forward_fallback_npu(
             attention, positions, hidden_states, forward_batch, mirror_kv, tail
@@ -500,7 +496,7 @@ def _forward_mxfp8_npu(
     positions_contiguous: bool,
 ) -> QkvResult:
     num_tokens = hidden_states.shape[0]
-    k_cache, v_cache, slot_mapping = _get_kv_cache_and_slots(attention)
+    k_cache, v_cache, slot_mapping = _get_kv_cache_and_slots(attention, forward_batch)
     if not _dynamic_abi_supported(hidden_states, positions, slot_mapping):
         return _forward_fallback_npu(
             attention, positions, hidden_states, forward_batch, mirror_kv, tail

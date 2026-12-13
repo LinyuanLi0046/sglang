@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import replace
+from functools import partial
 from typing import TYPE_CHECKING, Any, Tuple, Union
 
 import torch
@@ -48,7 +49,9 @@ from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.model_interfaces import prepare_language_model_inputs
 from sglang.srt.model_executor.runner.base_runner import BaseRunner
 from sglang.srt.model_executor.runner_utils.shared_read_event import (
+    can_publish_shared_read_done,
     maybe_publish_prefill_shared_read_done,
+    record_shared_read_done,
 )
 from sglang.srt.runtime_context import (
     get_exec,
@@ -74,6 +77,11 @@ class EagerRunner(BaseRunner):
         super().__init__(model_runner)
         mr = model_runner
         sa = mr.server_args
+        self._record_welm_read_done = (
+            partial(record_shared_read_done, mr, self.device_module)
+            if getattr(mr.attn_backend, "welm_shared_read_enabled", False)
+            else None
+        )
         # Built first so the cg runners coalesce onto its buffers via the shared
         # input pool; size to the largest tokens/req across modes the worker hits.
         num_tokens_per_req = 1
@@ -241,6 +249,9 @@ class EagerRunner(BaseRunner):
         # FIXME: add pp_proxy_tensors arg to all models
         kwargs = model_runner._pp_kwargs(pp_proxy_tensors)
 
+        if self._record_welm_read_done and can_publish_shared_read_done(model_runner):
+            kwargs["record_shared_read_done"] = self._record_welm_read_done
+
         ctx = device_timer_ctx(model_runner.device_timer, "decode")
 
         with (
@@ -328,6 +339,14 @@ class EagerRunner(BaseRunner):
 
         if not cp_active:
             forward_batch.attn_cp_metadata = None
+
+        if (
+            self._record_welm_read_done
+            and envs.SGLANG_ENABLE_PREFILL_WAR_READ_DONE.get()
+            and forward_batch.forward_mode in (ForwardMode.EXTEND, ForwardMode.MIXED)
+            and can_publish_shared_read_done(model_runner)
+        ):
+            kwargs["record_shared_read_done"] = self._record_welm_read_done
 
         category = (
             "target_verify"

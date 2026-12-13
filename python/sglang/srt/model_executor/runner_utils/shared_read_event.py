@@ -22,27 +22,36 @@ def make_external_event(device_module) -> Optional[torch.cuda.Event]:
         return None
 
 
+def can_publish_shared_read_done(model_runner) -> bool:
+    if not model_runner.spec_algorithm.supports_prefill_shared_read_done():
+        return False
+    # Host and storage offload copy a stashed chunk's KV ordered only behind the
+    # schedule stream, so they need the whole-forward barrier unless every such
+    # copy waits for the forward stream itself.
+    memory = get_memory()
+    if memory.enable_lmcache:
+        return False
+    if memory.enable_hierarchical_cache or memory.hicache_storage_backend is not None:
+        return model_runner.kv_offload_fenced_on_forward_stream
+    return True
+
+
+def record_shared_read_done(model_runner, device_module) -> None:
+    read_done = device_module.Event()
+    read_done.record()
+    model_runner.shared_read_done_event = read_done
+
+
 def maybe_publish_prefill_shared_read_done(
     model_runner, shared_read_ends: SharedReadEnds, device_module
 ) -> None:
     """Publish prefill read-done at the resolved pre-replay boundary."""
     if shared_read_ends is not SharedReadEnds.PRE_REPLAY:
         return
-    if not model_runner.spec_algorithm.supports_prefill_shared_read_done():
-        return
-    # Host and storage offload copy a stashed chunk's KV ordered only behind the
-    # schedule stream, so they need the whole-forward barrier unless every such
-    # copy waits for the forward stream itself.
-    memory = get_memory()
-    if memory.enable_lmcache or (
-        (memory.enable_hierarchical_cache or memory.hicache_storage_backend is not None)
-        and not model_runner.kv_offload_fenced_on_forward_stream
-    ):
+    if not can_publish_shared_read_done(model_runner):
         return
     logger.info_once(
         "Prefill shared-read-done fastpath active (%s)",
         type(model_runner.attn_backend).__name__,
     )
-    read_done = device_module.Event()
-    read_done.record()
-    model_runner.shared_read_done_event = read_done
+    record_shared_read_done(model_runner, device_module)

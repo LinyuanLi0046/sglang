@@ -56,6 +56,7 @@ class RequestRetirer:
         self.stream_output = stream_output
         # Called once per ended request; gamma-Ada records its latency.
         self.release_observer: Optional[Callable[[Req], None]] = None
+        self.fence_row_reuse: Optional[Callable[[Req], None]] = None
 
     def abort(
         self,
@@ -93,6 +94,8 @@ class RequestRetirer:
 
     def release(self, req: Req, *, checkpoint: bool) -> None:
         """Give back what an ended request holds; the caller finishes and streams it."""
+        if self.fence_row_reuse is not None and req.inflight_steps:
+            self.fence_row_reuse(req)
         _leave_owner_list(req)
         record_exit(req, "release")
         if self.release_observer is not None:
@@ -116,6 +119,8 @@ class RequestRetirer:
 
     def retract(self, req: Req, *, offload_kv: bool) -> bool:
         """Release a retracted request's memory uncheckpointed; return whether it can resume."""
+        if self.fence_row_reuse is not None and req.inflight_steps:
+            self.fence_row_reuse(req)
         if req.kv.holds_kv and self.hisparse_coordinator is not None:
             self.hisparse_coordinator.release_request(req)
 

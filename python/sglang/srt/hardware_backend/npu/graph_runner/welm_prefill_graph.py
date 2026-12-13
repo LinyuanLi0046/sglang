@@ -9,6 +9,7 @@ from sglang.kernels.welm_kernels_npu.prefill_metadata import (
 )
 from sglang.kernels.welm_kernels_npu.welm_rope import welm_rope_tiles_from_lengths
 from sglang.srt.environ import envs
+from sglang.srt.layers.attention.base_attn_backend import SharedReadEnds
 from sglang.srt.model_executor.forward_batch_info import build_welm_layer_row_metadata
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
 from sglang.srt.model_executor.runner.shape_key import ShapeKey
@@ -308,7 +309,7 @@ class WelmPrefillGraphAdapter:
 
         runner.backend.capture_one(key, run_once, capture_inputs=fb)
 
-    def prepare_replay(self, batch, static_batch):
+    def prepare_replay(self, batch, static_batch) -> SharedReadEnds:
         # Replay bypasses per-layer Python pool accessors. Order a pending
         # HiCache restore before reading either its mappings or KV contents.
         wait_for_layer_loads(self.runner.model_runner.token_to_kv_pool)
@@ -339,6 +340,13 @@ class WelmPrefillGraphAdapter:
             self.attn._prepare_flash_attn_graph_schedules(
                 self.metadata[key], self.geometries[mirror]
             )
+        # Both replays now consume private page tables, slots and OE IDs.
+        if (
+            self.attn.welm_shared_read_enabled
+            and envs.SGLANG_ENABLE_PREFILL_WAR_READ_DONE.get()
+        ):
+            return SharedReadEnds.PRE_REPLAY
+        return SharedReadEnds.UNKNOWN
 
     def tail_batch(self, batch, static_batch):
         # Keep the serving mode and request order for the eager logits head.

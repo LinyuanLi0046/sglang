@@ -12,11 +12,13 @@ non-NPU hosts.
 
 from __future__ import annotations
 
+import ctypes
 import logging
 import os
+import weakref
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import AbstractContextManager, contextmanager
-from functools import partial
+from functools import cache, partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Dict, Optional
 
@@ -32,9 +34,13 @@ from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
 from sglang.srt.hardware_backend.npu.attention.dcp import get_mla_dcp_backend
 from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
+from sglang.srt.layers.attention.base_attn_backend import SharedReadEnds
 from sglang.srt.model_executor.runner.shape_key import ShapeKey
 from sglang.srt.model_executor.runner_backend.base_graph_backend import (
     BaseGraphBackend,
+)
+from sglang.srt.model_executor.runner_utils.shared_read_event import (
+    can_publish_shared_read_done,
 )
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils import empty_context, get_bool_env_var, get_compiler_backend
@@ -50,10 +56,89 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+# CANN defines separate flags for event creation and recording in acl_rt.h.
+ACL_EVENT_SYNC = 0x01  # Cross-stream synchronization.
+ACL_EVENT_RECORD_EXTERNAL = 0x01  # Make the graph record visible outside the graph.
+
+
+def _check_acl(name, result):
+    # ACL_ERROR_API_NOT_SUPPORT, ACL_ERROR_FEATURE_UNSUPPORTED and
+    # ACL_ERROR_RT_FEATURE_NOT_SUPPORT are capability failures on older stacks.
+    if result in (200001, 200006, 207000):
+        raise NotImplementedError(f"{name} is unsupported (ACL error {result})")
+    if result:
+        raise RuntimeError(f"{name} failed with ACL error {result}")
+
+
+def _call_acl(function, *args):
+    _check_acl(function.__name__, function(*args))
+
+
+@cache
+def get_npu_shared_read_event_api():
+    """Resolve the optional external-event API once, before graph capture."""
+    try:
+        import acl
+
+        if not hasattr(acl.rt, "create_event_ex_with_flag"):
+            return None
+        function = ctypes.CDLL("libascendcl.so").aclrtRecordEventWithFlag
+    except (AttributeError, ImportError, OSError):
+        return None
+
+    function.argtypes = (ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32)
+    function.restype = ctypes.c_int
+    return acl.rt, function
+
+
+class NPUSharedReadEvent:
+    """Record a graph node that a stream outside the replay can wait on."""
+
+    @classmethod
+    def create(cls, device_module):
+        api = get_npu_shared_read_event_api()
+        if api is None:
+            return None
+        try:
+            return cls(device_module, *api)
+        except NotImplementedError:
+            return None
+
+    def __init__(self, device_module, acl_rt, record_event):
+        self._device_module = device_module
+        self._acl_rt = acl_rt
+        self._record_event = record_event
+        self._event, result = self._acl_rt.create_event_ex_with_flag(ACL_EVENT_SYNC)
+        _check_acl("create_event_ex_with_flag", result)
+        finalizer = weakref.finalize(
+            self, _call_acl, self._acl_rt.destroy_event, self._event
+        )
+        # CANN owns process-exit cleanup and may shut down before Python finalizers.
+        finalizer.atexit = False
+
+    def record(self, stream=None):
+        if stream is None:
+            stream = self._device_module.current_stream()
+        # Reading npu_stream flushes torch_npu's submission queue before the ACL call.
+        _call_acl(
+            self._record_event,
+            self._event,
+            stream.npu_stream,
+            ACL_EVENT_RECORD_EXTERNAL,
+        )
+
+    def wait(self, stream=None):
+        if stream is None:
+            stream = self._device_module.current_stream()
+        _call_acl(self._acl_rt.stream_wait_event, stream.npu_stream, self._event)
+
+
 class NPUCudaGraphBackend(BaseGraphBackend):
     """One torch.npu.NPUGraph per shape; attention metadata captured
     inside the graph. replay_with_input_update substitutes fresh
     seq_lens without re-recording."""
+
+    _welm_read_ends = SharedReadEnds.UNKNOWN
 
     def __init__(
         self,
@@ -63,6 +148,13 @@ class NPUCudaGraphBackend(BaseGraphBackend):
     ) -> None:
         self._decode_runner = cuda_graph_runner
         self._graphs: Dict[Any, Any] = {}
+        attn = getattr(cuda_graph_runner, "attn_backend", None)
+        if getattr(attn, "welm_shared_read_enabled", False):
+            self._welm_read_ends = attn.shared_read_ends(
+                cuda_graph_runner.capture_forward_mode
+            )
+        self._welm_read_events: dict[ShapeKey, NPUSharedReadEvent] = {}
+        self._captured_welm_read_event = None
         self._outputs: Dict[Any, Any] = {}
         self._pool = None
         self._device_module = cuda_graph_runner.device_module
@@ -95,7 +187,7 @@ class NPUCudaGraphBackend(BaseGraphBackend):
 
     @property
     def supports_shared_read_events(self) -> bool:
-        # Preserve the legacy NPUGraphRunner replay behavior.
+        # The common marker precedes model.forward. WeLM records after OE instead.
         return False
 
     @property
@@ -370,8 +462,33 @@ class NPUCudaGraphBackend(BaseGraphBackend):
                 dynamic=False,
                 backend=get_compiler_backend("npugraph_ex"),
             )
+        elif self._welm_read_ends is SharedReadEnds.IN_REPLAY:
+            # One external node per captured graph. Compiled forwards above run
+            # without this Python callback and keep their whole-forward fence.
+            event = NPUSharedReadEvent.create(self._device_module)
+            if event is None:
+                yield model.forward
+            else:
+                try:
+                    yield partial(
+                        model.forward,
+                        record_shared_read_done=partial(
+                            self._record_welm_read_done, event
+                        ),
+                    )
+                finally:
+                    self._captured_welm_read_event = None
         else:
             yield model.forward
+
+    def _record_welm_read_done(self, event):
+        if self._device_module.is_current_stream_capturing():
+            try:
+                event.record()
+            except NotImplementedError:
+                # No marker was recorded. Use this graph only if capture itself succeeds.
+                return
+            self._captured_welm_read_event = event
 
     def finish_capture_profile(self, options, profile_context):
         # NPU exports traces through its profiler handler.
@@ -465,6 +582,7 @@ class NPUCudaGraphBackend(BaseGraphBackend):
         else:
             graph_ctx = torch.npu.graph
 
+        self._captured_welm_read_event = None
         with graph_ctx(
             graph,
             pool=self._pool,
@@ -475,6 +593,12 @@ class NPUCudaGraphBackend(BaseGraphBackend):
 
         self._graphs[shape_key] = graph
         self._outputs[shape_key] = out
+        if self._welm_read_ends is SharedReadEnds.IN_REPLAY:
+            if self._captured_welm_read_event is None:
+                self._welm_read_events.pop(shape_key, None)
+            else:
+                self._welm_read_events[shape_key] = self._captured_welm_read_event
+                self._captured_welm_read_event = None
 
     def can_run(self, forward_batch: ForwardBatch, shape_key: ShapeKey) -> bool:
         return shape_key in self._graphs
@@ -551,7 +675,22 @@ class NPUCudaGraphBackend(BaseGraphBackend):
                     attr_name=self.get_update_attr_name(),
                     attr_type=[],
                 )
+        # WeLM native Flash has already filled its private page tables and
+        # skips host rebinding. With OE, its last shared read is inside this key.
+        read_done = None
+        if (
+            self._welm_read_ends is not SharedReadEnds.UNKNOWN
+            and static_forward_batch.forward_mode.is_decode()
+            and can_publish_shared_read_done(runner.model_runner)
+        ):
+            if self._welm_read_ends is SharedReadEnds.PRE_REPLAY:
+                read_done = self._device_module.Event()
+                read_done.record()
+            else:
+                read_done = self._welm_read_events.get(shape_key)
         self._graphs[shape_key].replay()
+        if self._welm_read_ends is not SharedReadEnds.UNKNOWN:
+            runner.model_runner.shared_read_done_event = read_done
         return self._outputs[shape_key]
 
     def _eagle_draft_extend_update_lengths(self, runner, forward_batch):
@@ -620,6 +759,7 @@ class NPUCudaGraphBackend(BaseGraphBackend):
             self._rebind_fence.synchronize()
             self._rebind_fence = None
         self._graphs.clear()
+        self._welm_read_events.clear()
         self._outputs.clear()
         self._pool = None
         self._decode_runner = None

@@ -1173,6 +1173,7 @@ class WelmModel(nn.Module):
         *,
         prefill_graph=None,
         mirror_phase=False,
+        record_shared_read_done=None,
     ):
         from sglang.srt.layers.dp_attention import get_is_extend_in_batch
         from sglang.srt.runtime_context import get_forward
@@ -1205,6 +1206,8 @@ class WelmModel(nn.Module):
                 else None
             )
             hidden = self.embed(ids, forward_batch, input_embeds, oe_ids)
+            if record_shared_read_done is not None:
+                record_shared_read_done()
             residual = None
             mirror_kv = {}
             layers = self.layers
@@ -1395,9 +1398,15 @@ class WeLMV4MoeForCausalLM(nn.Module):
         forward_batch,
         input_embeds=None,
         pp_proxy_tensors=None,
+        *,
+        record_shared_read_done=None,
     ):
         hidden, selected_tail = self.model(
-            input_ids, positions, forward_batch, input_embeds
+            input_ids,
+            positions,
+            forward_batch,
+            input_embeds,
+            record_shared_read_done=record_shared_read_done,
         )
         metadata = (
             _MirrorTailLogitsMetadata.from_forward_batch(forward_batch)

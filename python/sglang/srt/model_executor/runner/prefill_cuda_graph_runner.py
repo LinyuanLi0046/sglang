@@ -1512,8 +1512,9 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             static_forward_batch.attn_dcp_metadata = metadata
         attn_backend = self.model_runner.attn_backend
         if self.welm_prefill_graph is not None:
-            self.welm_prefill_graph.prepare_replay(forward_batch, static_forward_batch)
-            return SharedReadEnds.UNKNOWN
+            return self.welm_prefill_graph.prepare_replay(
+                forward_batch, static_forward_batch
+            )
         build_snapshot = False
         if self._is_full_backend:
             # Slot-padded shallow view: plan() must see exactly req_slots

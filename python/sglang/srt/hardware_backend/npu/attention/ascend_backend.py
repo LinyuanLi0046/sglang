@@ -50,7 +50,10 @@ from sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.config import (
     get_sparsity_driven_kv_offload_sparse_context_len,
 )
 from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
-from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
+from sglang.srt.layers.attention.base_attn_backend import (
+    AttentionBackend,
+    SharedReadEnds,
+)
 from sglang.srt.layers.attention.dsa.dsa_token_shard import (
     dsa_token_shard_cumulative_query_lens,
     dsa_token_shard_key_lens,
@@ -71,6 +74,7 @@ from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import (
     get_flags,
     get_parallel,
+    get_schedule,
     get_spec,
 )
 from sglang.srt.speculative.spec_info import SpecInput, SpecInputType
@@ -384,6 +388,7 @@ class AscendAttnBackend(AttentionBackend):
         self.is_draft_worker = model_runner.is_draft_worker
         self.speculative_step_id = speculative_step_id
         self.use_flash_attn = False
+        self.welm_shared_read_enabled = False
         self.speculative_step_offset_npu = torch.tensor(
             speculative_step_id + 1, device="npu"
         )
@@ -399,8 +404,18 @@ class AscendAttnBackend(AttentionBackend):
                 prepare_welm_decode_metadata,
             )
             from sglang.srt.layers.radix_attention import RadixAttention
+            from sglang.srt.managers.utils import is_war_barrier_enabled
 
             self.use_flash_attn = True
+            self.welm_shared_read_enabled = (
+                is_war_barrier_enabled()
+                and not envs.SGLANG_FORCE_COARSE_WAR_BARRIER.get()
+                and get_schedule().launches_before_result
+                and model_runner.spec_algorithm.is_none()
+            )
+            self._welm_has_oe = bool(
+                getattr(model_runner.model_config.hf_config, "oe_vocab_sizes", None)
+            )
             self.supports_prefill_cuda_graph_max_context_size = True
             # Native Flash reads the device lengths on every graph replay.
             self.needs_cpu_seq_lens = False
@@ -657,6 +672,18 @@ class AscendAttnBackend(AttentionBackend):
             self.dllm_block_size = self.dllm_config.block_size
 
         self.attn_cp_size = get_parallel().attn_cp_size
+
+    def shared_read_ends(self, fm: ForwardMode) -> SharedReadEnds:
+        if self.use_flash_attn and fm.is_decode():
+            if not self.welm_shared_read_enabled:
+                return SharedReadEnds.UNKNOWN
+            # Flash snapshots pages before replay. OE reads live history inside embed.
+            return (
+                SharedReadEnds.IN_REPLAY
+                if self._welm_has_oe
+                else SharedReadEnds.PRE_REPLAY
+            )
+        return super().shared_read_ends(fm)
 
     def _is_swa_layer(self, layer: RadixAttention) -> bool:
         return (

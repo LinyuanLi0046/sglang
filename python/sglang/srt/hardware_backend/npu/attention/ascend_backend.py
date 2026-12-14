@@ -413,9 +413,6 @@ class AscendAttnBackend(AttentionBackend):
                 and get_schedule().launches_before_result
                 and model_runner.spec_algorithm.is_none()
             )
-            self._welm_has_oe = bool(
-                getattr(model_runner.model_config.hf_config, "oe_vocab_sizes", None)
-            )
             self.supports_prefill_cuda_graph_max_context_size = True
             # Native Flash reads the device lengths on every graph replay.
             self.needs_cpu_seq_lens = False
@@ -677,12 +674,8 @@ class AscendAttnBackend(AttentionBackend):
         if self.use_flash_attn and fm.is_decode():
             if not self.welm_shared_read_enabled:
                 return SharedReadEnds.UNKNOWN
-            # Flash snapshots pages before replay. OE reads live history inside embed.
-            return (
-                SharedReadEnds.IN_REPLAY
-                if self._welm_has_oe
-                else SharedReadEnds.PRE_REPLAY
-            )
+            # Native Flash snapshots both KV page tables and write slots before replay.
+            return SharedReadEnds.PRE_REPLAY
         return super().shared_read_ends(fm)
 
     def _is_swa_layer(self, layer: RadixAttention) -> bool:

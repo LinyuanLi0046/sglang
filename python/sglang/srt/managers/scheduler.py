@@ -795,12 +795,6 @@ class Scheduler(
         self.init_beam_coordinator()
 
         self.init_request_retirer()
-        self._fence_welm_rows = getattr(
-            self.tp_worker.model_runner.attn_backend, "welm_shared_read_enabled", False
-        )
-        if self._fence_welm_rows:
-            self._welm_unfenced_step = None
-            self.request_retirer.fence_row_reuse = self._fence_welm_row_reuse
 
         self.maybe_wire_uniboost_gamma_ada()
 
@@ -2370,30 +2364,10 @@ class Scheduler(
         runner = self.model_worker.last_shared_read_runner
         ev = runner.shared_read_done_event
         runner.shared_read_done_event = None
-        fine = ev is not None and not envs.SGLANG_FORCE_COARSE_WAR_BARRIER.get()
-        if fine:
+        if ev is not None and not envs.SGLANG_FORCE_COARSE_WAR_BARRIER.get():
             self.schedule_stream.wait_event(ev)
         else:
             self.schedule_stream.wait_stream(self.forward_stream)
-        if self._fence_welm_rows:
-            self._welm_unfenced_step = self.forward_ct if fine else None
-            self._welm_writer_ids = None
-
-    def _fence_welm_row_reuse(self, req: Req) -> None:
-        # The result being processed has been popped, but still counts towards
-        # req.inflight_steps. Only a queued forward can still sample into its row.
-        if not self.result_queue:
-            return
-        batch, _ = self.result_queue[-1]
-        if batch.forward_iter != self._welm_unfenced_step:
-            return
-        if self._welm_writer_ids is None:
-            # Do not retain the requests after the result leaves the queue.
-            self._welm_writer_ids = {id(r) for r in batch.launched_reqs}
-        if id(req) in self._welm_writer_ids:
-            self.wait_for_launched_forward()
-            self._welm_unfenced_step = None
-            self._welm_writer_ids = None
 
     def wait_for_launched_forward(self) -> None:
         """Order later schedule_stream work after every launched forward, not only

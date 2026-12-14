@@ -17,7 +17,6 @@ from __future__ import annotations
 
 import logging
 from dataclasses import replace
-from functools import partial
 from typing import TYPE_CHECKING, Any, Tuple, Union
 
 import torch
@@ -77,10 +76,8 @@ class EagerRunner(BaseRunner):
         super().__init__(model_runner)
         mr = model_runner
         sa = mr.server_args
-        self._record_welm_read_done = (
-            partial(record_shared_read_done, mr, self.device_module)
-            if getattr(mr.attn_backend, "welm_shared_read_enabled", False)
-            else None
+        self._welm_shared_read_enabled = getattr(
+            mr.attn_backend, "welm_shared_read_enabled", False
         )
         # Built first so the cg runners coalesce onto its buffers via the shared
         # input pool; size to the largest tokens/req across modes the worker hits.
@@ -246,11 +243,10 @@ class EagerRunner(BaseRunner):
                 # e.g. Moss-VL's prefill cross-attention custom mask.
                 model_runner.model.prepare_forward_batch(forward_batch)
             model_runner.attn_backend.init_forward_metadata(forward_batch)
+        if self._welm_shared_read_enabled and can_publish_shared_read_done(model_runner):
+            record_shared_read_done(model_runner, self.device_module)
         # FIXME: add pp_proxy_tensors arg to all models
         kwargs = model_runner._pp_kwargs(pp_proxy_tensors)
-
-        if self._record_welm_read_done and can_publish_shared_read_done(model_runner):
-            kwargs["record_shared_read_done"] = self._record_welm_read_done
 
         ctx = device_timer_ctx(model_runner.device_timer, "decode")
 
@@ -341,12 +337,12 @@ class EagerRunner(BaseRunner):
             forward_batch.attn_cp_metadata = None
 
         if (
-            self._record_welm_read_done
+            self._welm_shared_read_enabled
             and envs.SGLANG_ENABLE_PREFILL_WAR_READ_DONE.get()
             and forward_batch.forward_mode in (ForwardMode.EXTEND, ForwardMode.MIXED)
             and can_publish_shared_read_done(model_runner)
         ):
-            kwargs["record_shared_read_done"] = self._record_welm_read_done
+            record_shared_read_done(model_runner, self.device_module)
 
         category = (
             "target_verify"

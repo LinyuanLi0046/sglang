@@ -822,6 +822,20 @@ def prepare_mlp_sync_batch_raw(
             local_forward_mode=local_forward_mode,
         )
     skip_all_gather = should_skip_scheduler_all_gather(num_dp_ranks)
+    mirror_num_requests = _local_mirror_num_requests(
+        local_batch, model_runner, num_tokens
+    )
+    welm_graph = (
+        getattr(prefill_graph_runner, "welm_prefill_graph", None)
+        if parallel.attn_dp_enabled
+        else None
+    )
+    if welm_graph is not None:
+        can_run_prefill_cuda_graph = (
+            can_run_prefill_cuda_graph
+            and not skip_all_gather
+            and welm_graph.can_vote(local_batch, mirror_num_requests)
+        )
 
     mlp_sync_info = MLPSyncBatchInfo(
         num_dp_ranks=num_dp_ranks,
@@ -844,9 +858,7 @@ def prepare_mlp_sync_batch_raw(
         drain_state=drain_column.local if drain_column is not None else 0,
         last_step_id=step_counter.last if step_counter is not None else 0,
         full_gc_vote=full_gc_vote is not None and full_gc_vote.local,
-        mirror_num_requests=_local_mirror_num_requests(
-            local_batch, model_runner, num_tokens
-        ),
+        mirror_num_requests=mirror_num_requests,
     )
 
     if num_dp_ranks == 1:
@@ -908,6 +920,24 @@ def prepare_mlp_sync_batch_raw(
         local_batch.dp_step_id = dp_step_id
 
     if batch_to_gather is not None:
+        if (
+            welm_graph is not None
+            and mlp_sync_info.can_run_prefill_cuda_graph
+            and mlp_sync_info.is_extend_in_batch
+        ):
+            # Both graph keys are rank-coupled, including when EP owns dispatch
+            # and the regular MLP path would retain only the local counts.
+            require_mlp_tp_gather = True
+            mirror_rows = mlp_sync_info.global_mirror_num_requests
+            if 0 in mirror_rows:
+                # A successful vote leaves only convertible decode ranks at 0.
+                # Each of their one-token extends contributes one Mirror row.
+                mlp_sync_info.global_mirror_num_requests = [
+                    requests or tokens
+                    for requests, tokens in zip(
+                        mirror_rows, mlp_sync_info.global_num_tokens, strict=True
+                    )
+                ]
         _update_gather_batch(
             batch_to_gather,
             mlp_sync_info,

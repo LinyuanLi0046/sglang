@@ -81,6 +81,7 @@ ALLOWED_KEYS_PER_PHASE = {
         "max_context_size",
         "full_prefill_max_req",
         "full_prefill_prefix_chunk_tokens",
+        "welm_mirror_bs",
         "max_seq_len",
     ),
 }
@@ -114,6 +115,8 @@ class PhaseConfig:
     # Prefill only: a batch whose longest sequence exceeds this replays eagerly, and
     # backends that capture context-wide work size it. None defers to token buckets.
     max_seq_len: Optional[int] = None
+    # WeLM NPU prefill only. The second graph is bucketed by requests.
+    welm_mirror_bs: Optional[List[int]] = None
 
 
 def default_prefill_backend() -> str:

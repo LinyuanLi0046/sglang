@@ -16,6 +16,53 @@ def _page_id(location, PAGE_SIZE: tl.constexpr):
 
 
 @triton.jit
+def _store_page_block(
+    req_table,
+    swa_map,
+    full_pages,
+    swa_pages,
+    row,
+    page,
+    length,
+    request,
+    PAGES: tl.constexpr,
+    CONTEXT: tl.constexpr,
+    REQ_ROWS: tl.constexpr,
+    PAGE_SIZE: tl.constexpr,
+    HAS_SWA: tl.constexpr,
+):
+    column = page * PAGE_SIZE
+    valid = (
+        (page < PAGES)
+        & (length > 0)
+        & (request >= 0)
+        & (request < REQ_ROWS)
+        & (column < length)
+        & (column < CONTEXT)
+    )
+    # Widen the table address, not all page arithmetic: the complete
+    # request pool can contain more than 2^31 entries.
+    full = tl.load(
+        req_table + request.to(tl.int64) * CONTEXT + column,
+        mask=valid,
+        other=0,
+    )
+    tl.store(
+        full_pages + row * PAGES + page,
+        _page_id(full, PAGE_SIZE),
+        mask=page < PAGES,
+    )
+    if HAS_SWA:
+        mapped = tl.load(swa_map + full, mask=valid & (full >= 0), other=0)
+        mapped = tl.where(full < 0, full, mapped)
+        tl.store(
+            swa_pages + row * PAGES + page,
+            _page_id(mapped, PAGE_SIZE),
+            mask=page < PAGES,
+        )
+
+
+@triton.jit
 def _welm_decode_metadata_kernel(
     req_table,
     req_ids,
@@ -51,35 +98,21 @@ def _welm_decode_metadata_kernel(
             page = (task - row * page_tiles) * BLOCK + lanes
             length = tl.load(lengths + row)
             request = tl.load(req_ids + row)
-            column = page * PAGE_SIZE
-            valid = (
-                (page < PAGES)
-                & (length > 0)
-                & (request >= 0)
-                & (request < REQ_ROWS)
-                & (column < length)
-                & (column < CONTEXT)
+            _store_page_block(
+                req_table,
+                swa_map,
+                full_pages,
+                swa_pages,
+                row,
+                page,
+                length,
+                request,
+                PAGES,
+                CONTEXT,
+                REQ_ROWS,
+                PAGE_SIZE,
+                HAS_SWA,
             )
-            # Widen the table address, not all page arithmetic: the complete
-            # request pool can contain more than 2^31 entries.
-            full = tl.load(
-                req_table + request.to(tl.int64) * CONTEXT + column,
-                mask=valid,
-                other=0,
-            )
-            tl.store(
-                full_pages + row * PAGES + page,
-                _page_id(full, PAGE_SIZE),
-                mask=page < PAGES,
-            )
-            if HAS_SWA:
-                mapped = tl.load(swa_map + full, mask=valid & (full >= 0), other=0)
-                mapped = tl.where(full < 0, full, mapped)
-                tl.store(
-                    swa_pages + row * PAGES + page,
-                    _page_id(mapped, PAGE_SIZE),
-                    mask=page < PAGES,
-                )
         else:
             # Keep slot locals distinct from page locals: Triton merges names
             # across this runtime branch, including unused scalar/vector pairs.

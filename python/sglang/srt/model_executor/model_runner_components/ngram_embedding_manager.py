@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from itertools import accumulate
+from itertools import accumulate, islice
 from typing import TYPE_CHECKING, Optional
 
 import torch
@@ -221,13 +221,22 @@ class NgramEmbeddingManager:
         if self.use_welm_token_table_kernels:
             # A previous extend batch can become the running decode batch.
             batch.ne_skip_token_table_update = None
-        if batch.forward_mode == ForwardMode.EXTEND:
+        mixed = (
+            self.use_welm_token_table_kernels
+            and batch.forward_mode == ForwardMode.MIXED
+        )
+        if batch.forward_mode == ForwardMode.EXTEND or mixed:
+            rows = zip(batch.reqs, batch.prefix_lens, batch.extend_lens, strict=True)
+            req_indices = batch.req_pool_indices
+            if mixed:
+                # Decode rows already have device history. Only stage prefill rows.
+                num_prefill = batch.num_prefill_rows()
+                rows = islice(rows, num_prefill)
+                req_indices = req_indices[:num_prefill]
             all_tokens = []
             column_starts = []
             request_lengths = []
-            for req, start, extend_len in zip(
-                batch.reqs, batch.prefix_lens, batch.extend_lens, strict=True
-            ):
+            for req, start, extend_len in rows:
                 end = start + extend_len
                 fill_ids = req.origin_input_ids + req.output_ids
                 if start == 0:
@@ -260,7 +269,7 @@ class NgramEmbeddingManager:
                 welmv4_token_table_ragged_update_npu(
                     self.table,
                     tokens_tensor,
-                    batch.req_pool_indices,
+                    req_indices,
                     offsets,
                     starts,
                     lengths,

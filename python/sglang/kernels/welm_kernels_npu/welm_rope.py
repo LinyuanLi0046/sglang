@@ -161,6 +161,13 @@ def build_welmv4_rope_segment_tile_starts_npu(
     if num_tokens <= 0 or num_tokens != num_position_tokens:
         return None
 
+    return welm_rope_tiles_from_lengths(segment_lengths, num_tokens)
+
+
+def welm_rope_tiles_from_lengths(segment_lengths, num_tokens):
+    # Graph lengths may include zero request slots. Real tiles end at sum(E),
+    # while the buffer capacity is fixed by the physical token bucket.
+    batch_size = segment_lengths.numel()
     # sum(ceil(length / 64)) <= ceil(sum(length) / 64) + B - 1.
     # Unused leading entries become empty [0, 0) tiles, so consumers can use
     # the fixed shape directly without learning the exact device-side count.
@@ -1477,6 +1484,68 @@ def _welmv4_inplace_rope_head_parallel_mirror_kernel_npu(
                 head_dim,
                 rope_dim,
             )
+
+
+def welmv4_inplace_rope_single_npu(
+    tensor: torch.Tensor,
+    positions: torch.Tensor,
+    cos_sin_cache: torch.Tensor,
+    *,
+    head_dim: int,
+    rope_dim: int,
+    segment_tile_starts: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Rotate one operand using existing kernels, without a dummy Q/K tensor.
+
+    The unused operand has zero heads: its stores are masked in the generic
+    kernel, and its Q head loop is empty in the segmented kernel. Passing the
+    same pointer therefore does NOT rotate the live operand twice.
+    """
+    rows, heads = tensor.shape[0], tensor.shape[-1] // head_dim
+    if positions.numel() != rows:
+        raise ValueError("WeLM single-operand RoPE positions must match its rows")
+    if segment_tile_starts is not None and heads in (1, 2):
+        tiles = segment_tile_starts.numel() - 1
+        _welmv4_inplace_rope_segmented_prefill_kernel_npu[
+            (min(tiles, _get_num_sms()),)
+        ](
+            tensor,
+            tensor,
+            positions,
+            cos_sin_cache,
+            segment_tile_starts,
+            tiles,
+            rows,
+            tensor.stride(0),
+            tensor.stride(0),
+            head_dim,
+            rope_dim,
+            _WELMV4_ROPE_PREFILL_TOKEN_BLOCK,
+            _WELMV4_ROPE_PREFILL_NUM_STAGES,
+            0,
+            heads,
+            multibuffer=True,
+        )
+    else:
+        _welmv4_inplace_rope_kernel_npu[(min(rows, _get_num_sms(multiplier=8)),)](
+            tensor,
+            tensor,
+            positions,
+            cos_sin_cache,
+            None,
+            rows,
+            0,
+            tensor.stride(0),
+            tensor.stride(0),
+            head_dim,
+            rope_dim,
+            4,
+            heads,
+            0,
+            triton.next_power_of_2(heads),
+            1,
+        )
+    return tensor
 
 
 def welmv4_inplace_rope_npu(

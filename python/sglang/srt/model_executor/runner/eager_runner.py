@@ -48,7 +48,9 @@ from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.model_interfaces import prepare_language_model_inputs
 from sglang.srt.model_executor.runner.base_runner import BaseRunner
 from sglang.srt.model_executor.runner_utils.shared_read_event import (
+    can_publish_shared_read_done,
     maybe_publish_prefill_shared_read_done,
+    record_shared_read_done,
 )
 from sglang.srt.runtime_context import (
     get_exec,
@@ -74,6 +76,9 @@ class EagerRunner(BaseRunner):
         super().__init__(model_runner)
         mr = model_runner
         sa = mr.server_args
+        self._welm_shared_read_enabled = getattr(
+            mr.attn_backend, "welm_shared_read_enabled", False
+        )
         # Built first so the cg runners coalesce onto its buffers via the shared
         # input pool; size to the largest tokens/req across modes the worker hits.
         num_tokens_per_req = 1
@@ -238,6 +243,8 @@ class EagerRunner(BaseRunner):
                 # e.g. Moss-VL's prefill cross-attention custom mask.
                 model_runner.model.prepare_forward_batch(forward_batch)
             model_runner.attn_backend.init_forward_metadata(forward_batch)
+        if self._welm_shared_read_enabled and can_publish_shared_read_done(model_runner):
+            record_shared_read_done(model_runner, self.device_module)
         # FIXME: add pp_proxy_tensors arg to all models
         kwargs = model_runner._pp_kwargs(pp_proxy_tensors)
 
@@ -328,6 +335,14 @@ class EagerRunner(BaseRunner):
 
         if not cp_active:
             forward_batch.attn_cp_metadata = None
+
+        if (
+            self._welm_shared_read_enabled
+            and envs.SGLANG_ENABLE_PREFILL_WAR_READ_DONE.get()
+            and forward_batch.forward_mode in (ForwardMode.EXTEND, ForwardMode.MIXED)
+            and can_publish_shared_read_done(model_runner)
+        ):
+            record_shared_read_done(model_runner, self.device_module)
 
         category = (
             "target_verify"

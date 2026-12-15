@@ -138,16 +138,12 @@ def _static_decode_supported(attention: "WelmAttention") -> bool:
     )
 
 
-def _get_kv_cache_and_slots(attention: "WelmAttention"):
-    backend = get_attn_backend()
-    k_cache, v_cache = backend.kv_layers.read(attention.attn.layer_id).kv()
-    forward_metadata = backend.forward_metadata
-    slot_mapping = (
-        forward_metadata.swa_out_cache_loc
-        if backend._is_swa_layer(attention.attn)
-        else forward_metadata.full_out_cache_loc_int64
+def _get_kv_cache_and_slots(attention: "WelmAttention", forward_batch: "ForwardBatch"):
+    buffers = get_attn_backend().get_fused_kv_write_buffers(
+        attention.attn, forward_batch
     )
-    return k_cache, v_cache, slot_mapping
+    # A missing slot mapping takes the existing unfused path for each kernel ABI.
+    return buffers if buffers is not None else (None, None, None)
 
 
 def _static_decode_abi_supported(
@@ -186,6 +182,47 @@ def _dynamic_abi_supported(
     )
 
 
+def _mirror_projection(attention, hidden_states):
+    if attention.is_mx:
+        return attention.qkv_proj(hidden_states)[0]
+    return F.linear(hidden_states, attention.qkv_proj_weight, attention.qkv_proj_bias)
+
+
+def _rotate_mirror_operand(attention, positions, tensor, segment_tile_starts=None):
+    from sglang.kernels.welm_kernels_npu.welm_rope import welmv4_inplace_rope_single_npu
+
+    return welmv4_inplace_rope_single_npu(
+        tensor.reshape(positions.numel(), -1),
+        positions,
+        attention.rotary_emb.cos_sin_cache,
+        head_dim=attention.head_dim,
+        rope_dim=attention.rotary_emb.rotary_dim,
+        segment_tile_starts=segment_tile_starts,
+    )
+
+
+def prepare_mirror_query(attention, positions, hidden):
+    q = _mirror_projection(attention, hidden)
+    if attention.q_norm is not None:
+        q = attention.q_norm(q.reshape(-1, attention.num_heads, attention.head_dim))[0]
+    return _rotate_mirror_operand(attention, positions, q.contiguous())
+
+
+def write_mirror_kv(attention, positions, raw_kv):
+    k, v = raw_kv
+    if attention.k_norm is not None:
+        k = mmq_style_k_rms_norm(
+            k.reshape(-1, attention.num_kv_heads, attention.head_dim).contiguous(),
+            attention.k_norm.weight,
+            attention.k_norm.eps,
+        )
+    backend = get_attn_backend()
+    k = _rotate_mirror_operand(
+        attention, positions, k, backend.forward_metadata.segment_tile_starts
+    )
+    backend.write_welm_prefill_kv(attention.attn, k, v)
+
+
 def _forward_fallback_npu(
     attention: "WelmAttention",
     positions: torch.Tensor,
@@ -197,25 +234,13 @@ def _forward_fallback_npu(
 ) -> QkvResult:
     if mirror_input is not None:
         k, v = mirror_input
-        q = (
-            attention.qkv_proj(hidden_states)[0]
-            if attention.is_mx
-            else F.linear(
-                hidden_states, attention.qkv_proj_weight, attention.qkv_proj_bias
-            )
-        )
+        q = _mirror_projection(attention, hidden_states)
     elif attention.mirror_consumer is None:
         q, k, v = attention.qkv_proj(hidden_states)[0].split(
             [attention.q_size, attention.kv_size, attention.kv_size], -1
         )
     else:
-        packed = (
-            attention.qkv_proj(hidden_states)[0]
-            if attention.is_mx
-            else F.linear(
-                hidden_states, attention.qkv_proj_weight, attention.qkv_proj_bias
-            )
-        )
+        packed = _mirror_projection(attention, hidden_states)
         q, k, v, raw_k, raw_v = packed.split(
             [attention.q_size] + [attention.kv_size] * 4, -1
         )
@@ -240,7 +265,8 @@ def _forward_fallback_npu(
         last_index=tail,
         positions_are_contiguous=forward_batch.batch_size == 1
         and forward_batch.forward_mode.is_extend_without_speculative()
-        and positions.numel() == forward_metadata.real_tokens,
+        and positions.numel() == forward_metadata.real_tokens
+        and forward_metadata.schedule_buffers is None,
         segment_tile_starts=forward_metadata.segment_tile_starts,
     )
     return q, k, v, False
@@ -263,7 +289,7 @@ def _forward_static_decode_npu(
         attention.q_size + (4 if has_mirror else 2) * attention.kv_size,
         2048,
     )
-    k_cache, v_cache, slot_mapping = _get_kv_cache_and_slots(attention)
+    k_cache, v_cache, slot_mapping = _get_kv_cache_and_slots(attention, forward_batch)
     if (
         weight.shape != expected_weight_shape
         or (has_mirror and attention.qkv_proj_bias is not None)
@@ -330,7 +356,7 @@ def _forward_mirror_decode_npu(
     raw_k, raw_v = mirror_input
     num_tokens = hidden_states.shape[0]
     weight = attention.qkv_proj_weight.data
-    k_cache, v_cache, slot_mapping = _get_kv_cache_and_slots(attention)
+    k_cache, v_cache, slot_mapping = _get_kv_cache_and_slots(attention, forward_batch)
     # Fused sources produce packed rows; unfused sources produce split views.
     # Specialize their actual row strides without copying either form.
     if (
@@ -416,7 +442,7 @@ def _forward_dynamic_bf16_npu(
     weight = (
         attention.qkv_proj_weight if has_mirror else attention.qkv_proj.weight
     ).data
-    k_cache, v_cache, slot_mapping = _get_kv_cache_and_slots(attention)
+    k_cache, v_cache, slot_mapping = _get_kv_cache_and_slots(attention, forward_batch)
     if not _dynamic_abi_supported(hidden_states, positions, slot_mapping):
         return _forward_fallback_npu(
             attention, positions, hidden_states, forward_batch, mirror_kv, tail
@@ -470,7 +496,7 @@ def _forward_mxfp8_npu(
     positions_contiguous: bool,
 ) -> QkvResult:
     num_tokens = hidden_states.shape[0]
-    k_cache, v_cache, slot_mapping = _get_kv_cache_and_slots(attention)
+    k_cache, v_cache, slot_mapping = _get_kv_cache_and_slots(attention, forward_batch)
     if not _dynamic_abi_supported(hidden_states, positions, slot_mapping):
         return _forward_fallback_npu(
             attention, positions, hidden_states, forward_batch, mirror_kv, tail
@@ -639,6 +665,7 @@ def _forward_prefill_npu(
     positions_contiguous = (
         mode == ForwardMode.EXTEND
         and forward_batch.batch_size == 1
+        and get_attn_backend().forward_metadata.schedule_buffers is None
         and forward_batch.extend_prefix_lens_cpu[0] + num_tokens
         <= attention.rotary_emb.cos_sin_cache.shape[0]
     )

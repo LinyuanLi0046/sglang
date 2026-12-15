@@ -32,9 +32,14 @@ from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
 from sglang.srt.hardware_backend.npu.attention.dcp import get_mla_dcp_backend
 from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
+from sglang.srt.layers.attention.base_attn_backend import SharedReadEnds
 from sglang.srt.model_executor.runner.shape_key import ShapeKey
 from sglang.srt.model_executor.runner_backend.base_graph_backend import (
     BaseGraphBackend,
+)
+from sglang.srt.model_executor.runner_utils.shared_read_event import (
+    can_publish_shared_read_done,
+    record_shared_read_done,
 )
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils import empty_context, get_bool_env_var, get_compiler_backend
@@ -551,6 +556,15 @@ class NPUCudaGraphBackend(BaseGraphBackend):
                     attr_name=self.get_update_attr_name(),
                     attr_type=[],
                 )
+            if getattr(attn_backend, "welm_shared_read_enabled", False):
+                if (
+                    attn_backend.shared_read_ends(static_forward_batch.forward_mode)
+                    is SharedReadEnds.PRE_REPLAY
+                    and can_publish_shared_read_done(runner.model_runner)
+                ):
+                    record_shared_read_done(runner.model_runner, self._device_module)
+                else:
+                    runner.model_runner.shared_read_done_event = None
         self._graphs[shape_key].replay()
         return self._outputs[shape_key]
 

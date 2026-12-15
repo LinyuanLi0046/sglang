@@ -652,11 +652,14 @@ class WelmMoE(nn.Module):
         shared = logits = None
         if hidden.shape[0]:
             logits = torch.mm(hidden, self.router_weight_t, out_dtype=torch.float32)
-            if overlap_shared:
+            if overlap_shared and mode != "prefill":
                 # Keep this main-stream copy alive until the shared stream rejoins.
                 shared_input = hidden.clone()
                 shared = process_shared_expert(shared_input, self._forward_shared_expert)
         topk = self.topk(hidden, logits)
+        if overlap_shared and mode == "prefill":
+            # Launch after TopK to overlap AllGather, which only reads local rows.
+            shared = process_shared_expert(hidden, self._forward_shared_expert)
         if self.ep and mode in ("allreduce", "low_latency", "allgather"):
             from sglang.srt.runtime_context import get_forward
 
@@ -890,6 +893,7 @@ class WelmModel(nn.Module):
                     "WeLM target EP with attention DP requires prefill=allgather"
                 )
 
+            self.prefill_mode = ops.prefill
             self.decode_mode = ops.decode
             self.mirror_mode = ops.mirror or (
                 "allgather" if parallel.attn_dp_enabled else "allreduce"
@@ -1331,7 +1335,7 @@ class WelmModel(nn.Module):
                     hidden = layer.mlp(
                         hidden,
                         mode,
-                        disable_shared_overlap=group_extend and not mirror,
+                        disable_shared_overlap=self.prefill_mode != "allgather",
                     )
             else:
                 hidden = layer.mlp(

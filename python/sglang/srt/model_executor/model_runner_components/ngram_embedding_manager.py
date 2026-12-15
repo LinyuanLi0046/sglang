@@ -221,23 +221,15 @@ class NgramEmbeddingManager:
         if self.use_welm_token_table_kernels:
             # A previous extend batch can become the running decode batch.
             batch.ne_skip_token_table_update = None
-            if (
-                batch.forward_mode == ForwardMode.EXTEND
-                and batch.decoding_reqs is not None
-            ):
-                # DP converted these decode rows to one-token extends. Their
-                # most recent sampled tokens already live in the device table.
-                return batch
         mixed = (
             self.use_welm_token_table_kernels
             and batch.forward_mode == ForwardMode.MIXED
         )
         if batch.forward_mode == ForwardMode.EXTEND or mixed:
-            # Running decode rows already own device history, including the token
-            # just sampled on the forward stream. Only stage new prefill rows.
             rows = zip(batch.reqs, batch.prefix_lens, batch.extend_lens, strict=True)
             req_indices = batch.req_pool_indices
             if mixed:
+                # Decode rows already have device history. Only stage prefill rows.
                 num_prefill = batch.num_prefill_rows()
                 rows = islice(rows, num_prefill)
                 req_indices = req_indices[:num_prefill]

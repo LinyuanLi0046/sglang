@@ -915,6 +915,12 @@ class WelmModel(nn.Module):
                         "decode=allreduce or low_latency"
                     )
 
+        # EP AllReduce uses the full TP group, which is also attention TP
+        # whenever this transport is enabled. The two groups below may alias.
+        parallel.attn_tp_group.enable_hccl_outplace_all_reduce()
+        if not self.ep:
+            parallel.moe_tp_group.enable_hccl_outplace_all_reduce()
+
         offload = get_exec().offload
         host = offload.ple_offload_embedding
 

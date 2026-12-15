@@ -611,6 +611,8 @@ class GroupCoordinator:
         if use_xpu_communicator and self.world_size > 1:
             self.xpu_communicator = XpuCommunicator(group=self.device_group)
 
+        self._pyhccl_comm = None
+
         # Create message queue
         from sglang.srt.distributed.device_communicators.shm_broadcast import (
             MessageQueue,
@@ -743,6 +745,15 @@ class GroupCoordinator:
             with maybe_pynccl_context, maybe_pymscclpp_context:
                 yield graph_capture_context
 
+    def enable_hccl_outplace_all_reduce(self) -> None:
+        if self.world_size == 1 or self._pyhccl_comm is not None:
+            return
+        from sglang.srt.distributed.device_communicators.pyhccl import (
+            PyHcclCommunicator,
+        )
+
+        self._pyhccl_comm = PyHcclCommunicator(self.device_group, self.device)
+
     def all_reduce(self, input_: torch.Tensor) -> torch.Tensor:
         """
         User-facing all-reduce function before we actually call the
@@ -774,6 +785,13 @@ class GroupCoordinator:
 
         if self.hpu_communicator is not None and not self.hpu_communicator.disabled:
             return self.hpu_communicator.all_reduce(input_)
+
+        if self._pyhccl_comm is not None and self._pyhccl_comm.can_all_reduce(input_):
+            return outplace_all_reduce(
+                input_,
+                group_name=self.unique_name,
+                outplace_all_reduce_method="npu_hccl",
+            )
 
         if self.xpu_communicator is not None and not self.xpu_communicator.disabled:
             # Route through inplace_all_reduce custom op so Dynamo treats this as
@@ -1096,6 +1114,8 @@ class GroupCoordinator:
     def _all_reduce_out_place(
         self, input_: torch.Tensor, outplace_all_reduce_method: str
     ) -> torch.Tensor:
+        if outplace_all_reduce_method == "npu_hccl":
+            return self._pyhccl_comm.all_reduce(input_)
         pynccl_comm = self.get_available_pynccl_comm()
         if outplace_all_reduce_method == "auto":
             outplace_all_reduce_method = self._resolve_outplace_all_reduce_method(
@@ -2237,6 +2257,9 @@ class GroupCoordinator:
         return tensor
 
     def destroy(self):
+        if self._pyhccl_comm is not None:
+            self._pyhccl_comm.close()
+            self._pyhccl_comm = None
         # Must precede destroy_process_group(): FlashInfer's workspace
         # teardown collectives on the group it was built with.
         if self.pcie_ipc_comm is not None:

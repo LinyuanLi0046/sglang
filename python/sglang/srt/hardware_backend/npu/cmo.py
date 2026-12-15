@@ -1,5 +1,5 @@
 import torch
-from sgl_kernel_npu.operators import data_move as npu_data_move_ops
+import torch_npu
 
 cmo_stream = None
 share_stream = None
@@ -29,11 +29,6 @@ def prepare_weight_cache(handle, cache, PREFETCH_MAX_SIZE=1000000000):
     if cache is None:
         return
 
-    from sglang.srt.hardware_backend.npu.utils import is_npu_op_supported
-
-    if not is_npu_op_supported(npu_data_move_ops.prefetch):
-        return
-
     stream = get_cmo_stream()
     if stream is None:
         stream = torch.npu.Stream()
@@ -42,13 +37,13 @@ def prepare_weight_cache(handle, cache, PREFETCH_MAX_SIZE=1000000000):
     with torch.npu.stream(stream):
         if isinstance(cache, list):
             for weight in cache:
-                npu_data_move_ops.prefetch(
+                torch_npu.npu_prefetch(
                     weight,
                     handle,
                     PREFETCH_MAX_SIZE,
                 )
         else:
-            npu_data_move_ops.prefetch(
+            torch_npu.npu_prefetch(
                 cache,
                 handle,
                 PREFETCH_MAX_SIZE,

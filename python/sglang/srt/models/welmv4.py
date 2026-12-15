@@ -517,7 +517,7 @@ class WelmAttention(nn.Module):
             return [self.qkv_proj.weight, scale]
         return self.qkv_proj.weight
 
-    def forward(self, hidden, positions, batch, mirror_kv, tail):
+    def forward(self, hidden, positions, batch, mirror_kv, tail, *, prefetch=False):
         if mirror_kv is None:
             # Graph two reads the consumer KV written by graph one.
             q = prepare_mirror_query(self, positions, hidden)
@@ -539,8 +539,14 @@ class WelmAttention(nn.Module):
             sinks=self.attn_sink,
             mirror_prefill=tail is not None or mirror_kv is None,
         )
+        if prefetch:
+            weight = self.o_proj.weight
+            scale = getattr(self.o_proj, "weight_scale_inv", None)
+            prepare_weight_cache(out, [weight, scale] if scale is not None else weight)
         gate = self.gate_proj(hidden)[0].unsqueeze(-1)
         inplace_sigmoid_mul_npu(gate, out.view(-1, self.num_heads, self.head_dim))
+        if prefetch:
+            wait_cmo_stream()
         return self.o_proj(out.reshape(hidden.shape[0], self.q_size))[0]
 
 
@@ -1259,7 +1265,9 @@ class WelmModel(nn.Module):
             if prefetch:
                 wait_cmo_stream()
             partial = (
-                layer.self_attn(hidden, positions, forward_batch, mirror_kv, tail)
+                layer.self_attn(
+                    hidden, positions, forward_batch, mirror_kv, tail, prefetch=prefetch
+                )
                 if rows
                 else hidden
             )

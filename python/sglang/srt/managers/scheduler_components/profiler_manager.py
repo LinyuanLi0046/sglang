@@ -22,7 +22,7 @@ from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import get_device
 from sglang.srt.utils import is_mps, is_npu
 from sglang.srt.utils.profile_merger import ProfileMerger
-from sglang.srt.utils.profile_utils import ProfileManager
+from sglang.srt.utils.profile_utils import ProfileManager, build_npu_profiler_config
 from sglang.srt.utils.torch_npu_patch_utils import apply_torch_npu_patches
 
 if TYPE_CHECKING:
@@ -230,11 +230,9 @@ class SchedulerProfilerManager:
                 experimental_config=(
                     None
                     if not _is_npu
-                    else torch_npu.profiler._ExperimentalConfig(
+                    else build_npu_profiler_config(
                         export_type=torch_npu.profiler.ExportType.Text,
-                        profiler_level=torch_npu.profiler.ProfilerLevel.Level1,
                         msprof_tx=False,
-                        aic_metrics=torch_npu.profiler.AiCMetrics.PipeUtilization,
                         l2_cache=False,
                         op_attr=False,
                         data_simplification=False,

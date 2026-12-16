@@ -56,6 +56,7 @@ from sglang.srt.layers.vocab_parallel_embedding import (
 )
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_context import get_attn_backend
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.runtime_context import get_exec, get_parallel
 from sglang.srt.utils import is_npu
@@ -77,7 +78,12 @@ if is_npu():
     from sglang.srt.hardware_backend.npu.modules.welm_attention_gqa_preprocess import (
         forward_gqa_prepare_npu,
         prepare_mirror_query,
+        prepare_prefill_qkv_overlap,
         write_mirror_kv,
+    )
+    from sglang.srt.hardware_backend.npu.modules.welm_prefill_overlap import (
+        WelmPrefillOverlap,
+        project_and_reduce_scatter,
     )
     from sglang.srt.hardware_backend.npu.utils import (
         process_shared_expert,
@@ -517,12 +523,19 @@ class WelmAttention(nn.Module):
             return [self.qkv_proj.weight, scale]
         return self.qkv_proj.weight
 
-    def forward(self, hidden, positions, batch, mirror_kv, tail, *, prefetch=False):
+    def forward(
+        self, hidden, positions, batch, mirror_kv, tail, *, prefetch=False, plan=None
+    ):
+        gate_input = None
         if mirror_kv is None:
             # Graph two reads the consumer KV written by graph one.
             q = prepare_mirror_query(self, positions, hidden)
             k = v = None
             kv_cache_written = True
+        elif plan is not None and plan.gather_input:
+            (q, k, v, kv_cache_written), gate_input = prepare_prefill_qkv_overlap(
+                self, positions, hidden, batch, mirror_kv, plan
+            )
         else:
             q, k, v, kv_cache_written = forward_gqa_prepare_npu(
                 self, positions, hidden, batch, mirror_kv, tail
@@ -543,11 +556,19 @@ class WelmAttention(nn.Module):
             weight = self.o_proj.weight
             scale = getattr(self.o_proj, "weight_scale_inv", None)
             prepare_weight_cache(out, [weight, scale] if scale is not None else weight)
-        gate = self.gate_proj(hidden)[0].unsqueeze(-1)
+        gate = (
+            self.gate_proj(hidden)[0].unsqueeze(-1)
+            if gate_input is None
+            else gate_input.project(self.gate_proj)
+        )
         inplace_sigmoid_mul_npu(gate, out.view(-1, self.num_heads, self.head_dim))
         if prefetch:
             wait_cmo_stream()
-        return self.o_proj(out.reshape(hidden.shape[0], self.q_size))[0]
+        # Deferred AG leaves hidden sharded, while Flash returns full rows.
+        out = out.reshape(-1, self.q_size)
+        if plan is not None and plan.reduce_output:
+            return project_and_reduce_scatter(plan, self.o_proj, out)
+        return self.o_proj(out)[0]
 
 
 class WelmMoE(nn.Module):
@@ -1078,6 +1099,11 @@ class WelmModel(nn.Module):
             for i in range(config.num_hidden_layers)
         )
         self.norm = WelmV4FusedRMSNorm(config.hidden_size, config.rms_norm_eps)
+        self.prefill_overlap = (
+            WelmPrefillOverlap(parallel, self.layers)
+            if parallel.attn_tp_size > 1 and (self.ep or parallel.attn_dp_size > 1)
+            else None
+        )
 
     def supports_mirror_prefill(self, runner):
         """Whether this runner supports WeLM two-graph prefill."""
@@ -1226,6 +1252,23 @@ class WelmModel(nn.Module):
             layers = self.layers
         tp = parallel.attn_tp_size
         rows = hidden.shape[0]
+        # MAX_LEN can present a local Decode/Idle as EXTEND. Prompt graphs
+        # instead use the fixed collective schedule of the captured bucket.
+        overlap_buffers = None
+        if (
+            self.prefill_overlap is not None
+            and group_extend
+            and rows
+            and not mirror_phase
+            and not get_forward().sp_active
+        ):
+            local_mode = forward_batch._original_forward_mode
+            if local_mode is None:
+                local_mode = forward_batch.forward_mode
+            if prefill_graph is not None:
+                overlap_buffers = prefill_graph.overlap_buffers
+            elif local_mode in (ForwardMode.EXTEND, ForwardMode.MIXED):
+                overlap_buffers = {}
         previous_sharded = False
         tail = None
         for layer in layers:
@@ -1238,7 +1281,12 @@ class WelmModel(nn.Module):
                 prepare_weight_cache(hidden, layer.self_attn.get_qkv_prefetch_weights())
             if not (mirror_phase and layer.layer_id == self.first_mirror):
                 hidden, residual = layer.prepare_attention(hidden, residual)
-            if previous_sharded and rows:
+            plan = None
+            if overlap_buffers is not None and not mirror:
+                plan = self.prefill_overlap.plan(
+                    layer.self_attn, hidden, rows, previous_sharded, overlap_buffers
+                )
+            if previous_sharded and rows and (plan is None or not plan.gather_input):
                 hidden = attn_tp_gather(hidden, owned=True)[:rows]
             if row_metadata.can_trim and layer.layer_id == self.first_mirror:
                 if previous_sharded:
@@ -1276,7 +1324,13 @@ class WelmModel(nn.Module):
                 wait_cmo_stream()
             partial = (
                 layer.self_attn(
-                    hidden, positions, forward_batch, mirror_kv, tail, prefetch=prefetch
+                    hidden,
+                    positions,
+                    forward_batch,
+                    mirror_kv,
+                    tail,
+                    prefetch=prefetch,
+                    plan=plan,
                 )
                 if rows
                 else hidden
@@ -1285,9 +1339,10 @@ class WelmModel(nn.Module):
                 prepare_weight_cache(partial, layer.mlp.router_weight_t)
             shard_rows = geometry.shard_rows
             if sharded and rows:
-                partial = attn_tp_reduce_scatter(
-                    _pad_rows(partial, geometry.padded_rows).contiguous()
-                )
+                if plan is None or not plan.reduce_output:
+                    partial = attn_tp_reduce_scatter(
+                        _pad_rows(partial, geometry.padded_rows).contiguous()
+                    )
                 if not previous_sharded:
                     residual = _pad_rows(residual, geometry.padded_rows)[
                         geometry.residual_slice

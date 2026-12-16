@@ -140,6 +140,7 @@ class FusedQkvProjNormRopeCacheKernel:
         return_v: bool = False,
         has_mirror: bool = True,
         positions_contiguous: bool = True,
+        rank_chunk_layout: bool = False,
     ):
         # Trace-time constants: fold the optional v materialization, the
         # mirror block-store, and the cos/sin load mode away before IR
@@ -153,6 +154,7 @@ class FusedQkvProjNormRopeCacheKernel:
         self.return_v = bool(return_v)
         self.has_mirror = bool(has_mirror)
         self.positions_contiguous = bool(positions_contiguous)
+        self.rank_chunk_layout = bool(rank_chunk_layout)
 
     @jit
     def _rope_q(self, in_ch, out_ch, cs_ch, cur_rows):
@@ -413,11 +415,99 @@ class FusedQkvProjNormRopeCacheKernel:
         gm_v_cache: Tensor,
         epsilon,
     ):
+        """The shared device body is inlined at trace time."""
+        self._run(
+            gm_hidden,
+            gm_weight,
+            gm_gamma,
+            gm_positions,
+            gm_cos_sin,
+            gm_slot,
+            gm_q,
+            gm_k,
+            gm_v,
+            gm_mk,
+            gm_mv,
+            gm_k_cache,
+            gm_v_cache,
+            epsilon,
+            0,
+            0,
+            0,
+        )
+
+    def rank_chunk(
+        self,
+        gm_hidden: Tensor,
+        gm_weight: Tensor,
+        gm_gamma: Tensor,
+        gm_positions: Tensor,
+        gm_cos_sin: Tensor,
+        gm_slot: Tensor,
+        gm_q: Tensor,
+        gm_k: Tensor,
+        gm_v: Tensor,
+        gm_mk: Tensor,
+        gm_mv: Tensor,
+        gm_k_cache: Tensor,
+        gm_v_cache: Tensor,
+        epsilon,
+        full_local_rows,
+        chunk_local_rows,
+        chunk_start,
+    ):
+        """Rank-local packed input, full original-order output device entry."""
+        self._run(
+            gm_hidden,
+            gm_weight,
+            gm_gamma,
+            gm_positions,
+            gm_cos_sin,
+            gm_slot,
+            gm_q,
+            gm_k,
+            gm_v,
+            gm_mk,
+            gm_mv,
+            gm_k_cache,
+            gm_v_cache,
+            epsilon,
+            full_local_rows,
+            chunk_local_rows,
+            chunk_start,
+        )
+
+    @jit
+    def _run(
+        self,
+        gm_hidden: Tensor,
+        gm_weight: Tensor,
+        gm_gamma: Tensor,
+        gm_positions: Tensor,
+        gm_cos_sin: Tensor,
+        gm_slot: Tensor,
+        gm_q: Tensor,
+        gm_k: Tensor,
+        gm_v: Tensor,
+        gm_mk: Tensor,
+        gm_mv: Tensor,
+        gm_k_cache: Tensor,
+        gm_v_cache: Tensor,
+        epsilon,
+        full_local_rows,
+        chunk_local_rows,
+        chunk_start,
+    ):
         block_idx = get_block_idx()
         block_num = get_block_num()
         sub = get_subblock_id()
 
-        m_rows = gm_hidden.shape[0]
+        if const_expr(self.rank_chunk_layout):
+            # Each rank segment owns its tail tile; no tile crosses ranks.
+            m_rows = chunk_local_rows
+            rank_count = gm_hidden.shape[0] // chunk_local_rows
+        else:
+            m_rows = gm_hidden.shape[0]
         m_pairs = (m_rows + PAIR_M - 1) // PAIR_M
         # Unit count follows the projection width: 2560 = mirror-source
         # layer (10 units, Q/K/V/mirror_k/mirror_v), 2048 = plain layer
@@ -463,16 +553,39 @@ class FusedQkvProjNormRopeCacheKernel:
         # assignment gives 65 pairs / 32 cores = 2.03 waves — one core runs a
         # 3rd wave while the rest idle. Item granularity spreads
         # m_pairs*n_units items evenly (<=3.4% skew).
-        total_items = m_pairs * n_units
+        if const_expr(self.rank_chunk_layout):
+            total_items = rank_count * m_pairs * n_units
+        else:
+            total_items = m_pairs * n_units
         for item in range(block_idx, total_items, block_num):
-            pair = item // n_units
-            u = item - pair * n_units
-            hidden_span = gm_hidden
-            q_span = gm_q
-            k_span = gm_k
-            v_span = gm_v
-            mk_span = gm_mk
-            mv_span = gm_mv
+            if const_expr(self.rank_chunk_layout):
+                rank_pair = item // n_units
+                rank = rank_pair // m_pairs
+                pair = rank_pair - rank * m_pairs
+                u = item - rank_pair * n_units
+                input_base = rank * chunk_local_rows
+                output_base = rank * full_local_rows + chunk_start
+                # Interval aliases retain the actual rank-local tail extent.
+                hidden_span = gm_hidden[input_base : input_base + m_rows, None]
+                q_span = gm_q[output_base : output_base + m_rows, None]
+                k_span = gm_k[output_base : output_base + m_rows, None]
+                v_span = gm_v[output_base : output_base + m_rows, None]
+                if const_expr(self.has_mirror):
+                    mk_span = gm_mk[output_base : output_base + m_rows, None]
+                    mv_span = gm_mv[output_base : output_base + m_rows, None]
+                else:
+                    # Plain-layer one-row stand-ins must not use global offsets.
+                    mk_span = gm_mk
+                    mv_span = gm_mv
+            else:
+                pair = item // n_units
+                u = item - pair * n_units
+                hidden_span = gm_hidden
+                q_span = gm_q
+                k_span = gm_k
+                v_span = gm_v
+                mk_span = gm_mk
+                mv_span = gm_mv
 
             cur_tokens = m_rows - pair * PAIR_M
             if cur_tokens > PAIR_M:
@@ -490,7 +603,10 @@ class FusedQkvProjNormRopeCacheKernel:
             # though every per-row loop below is empty.
             if row0 >= m_rows:
                 row0 = m_rows - 1
-            meta_row0 = row0
+            if const_expr(self.rank_chunk_layout):
+                meta_row0 = output_base + row0
+            else:
+                meta_row0 = row0
 
             # Preserve the existing per-item gamma preload.
             gamma_w = gamma_ch.next_write()
@@ -735,6 +851,59 @@ class FusedQkvProjNormRopeCache:
             eps,
         )
 
+    @host
+    def run_rank_chunk(
+        self,
+        gm_hidden,
+        gm_weight,
+        gm_gamma,
+        gm_positions,
+        gm_cos_sin,
+        gm_slot,
+        gm_q,
+        gm_k,
+        gm_v,
+        gm_mk,
+        gm_mv,
+        gm_k_cache,
+        gm_v_cache,
+        eps: float,
+        full_local_rows: int,
+        chunk_local_rows: int,
+        chunk_start: int,
+    ):
+        rank_count = gm_hidden.shape[0] // chunk_local_rows
+        pairs_per_rank = (chunk_local_rows + PAIR_M - 1) // PAIR_M
+        block_dim = rank_count * pairs_per_rank * (gm_weight.shape[0] // BASE_N)
+        grid_cap = _aic_block_limit()
+        if block_dim > grid_cap:
+            block_dim = grid_cap
+        op = FusedQkvProjNormRopeCacheKernel(
+            self._return_v,
+            self._has_mirror,
+            self._positions_contiguous,
+            rank_chunk_layout=True,
+        )
+        op[block_dim].rank_chunk(
+            gm_hidden,
+            gm_weight,
+            gm_gamma,
+            gm_positions,
+            gm_cos_sin,
+            gm_slot,
+            gm_q,
+            gm_k,
+            gm_v,
+            gm_mk,
+            gm_mv,
+            gm_k_cache,
+            gm_v_cache,
+            eps,
+            full_local_rows,
+            chunk_local_rows,
+            chunk_start,
+        )
+
 
 def compile_aot(
     qkv_width,
@@ -766,6 +935,31 @@ def compile_aot(
     mirror layers, mk/mv) are runtime-equality-checked by the framework on
     every launch.
     """
+    return _compile_aot(
+        qkv_width, num_slots, max_pos, return_v, positions_contiguous, rank_chunk=False
+    )
+
+
+def compile_aot_rank_chunk(
+    qkv_width,
+    num_slots,
+    max_pos,
+    return_v=False,
+    positions_contiguous=True,
+):
+    """Project P*m packed rows into P*L original-order outputs.
+
+    Append int64 L, m, start to the ordinary ABI. Each rank supplies
+    rows [start, start + m) from its L-row shard.
+    """
+    return _compile_aot(
+        qkv_width, num_slots, max_pos, return_v, positions_contiguous, rank_chunk=True
+    )
+
+
+def _compile_aot(
+    qkv_width, num_slots, max_pos, return_v, positions_contiguous, *, rank_chunk
+):
     n_units = qkv_width // HEAD_DIM
     if n_units * HEAD_DIM != qkv_width or n_units not in (8, 10):
         raise ValueError(f"qkv_width must be 2048 or 2560, got {qkv_width}")
@@ -774,11 +968,13 @@ def compile_aot(
         has_mirror=(n_units == 10),
         positions_contiguous=positions_contiguous,
     )
-    m = Dim("M", min=1)
+    m = Dim("Mfull" if rank_chunk else "M", min=1)
+    input_rows = Dim("Mchunk", min=1) if rank_chunk else m
+    run = op.run_rank_chunk if rank_chunk else op.run
     mirror_rows = m if n_units == 10 else 1  # plain stand-ins stay (1, 256)
     bf, f32, i64 = BF16, F32, dtypes.int64
     specs = (
-        TensorSpec((m, HIDDEN), bf),
+        TensorSpec((input_rows, HIDDEN), bf),
         TensorSpec((qkv_width, HIDDEN), bf),
         TensorSpec((1, HEAD_DIM), bf),
         TensorSpec((m,), i64),
@@ -793,8 +989,10 @@ def compile_aot(
         TensorSpec((num_slots, HEAD_DIM), bf),
         dtypes.float32,
     )
-    op.run.setOpConfig(
+    run.setOpConfig(
         superkernel={"enabled": False},
         compile={"force_jit": True},
     )
-    return cannbotdsl.compile(op.run, *specs)
+    if rank_chunk:
+        specs += (i64, i64, i64)
+    return cannbotdsl.compile(run, *specs)

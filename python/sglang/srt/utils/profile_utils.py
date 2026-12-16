@@ -31,6 +31,32 @@ if _is_npu:
 logger = logging.getLogger(__name__)
 
 
+def build_npu_profiler_config(**kwargs):
+    profiler = torch_npu.profiler
+    levels = {
+        0: profiler.ProfilerLevel.Level0,
+        1: profiler.ProfilerLevel.Level1,
+        2: profiler.ProfilerLevel.Level2,
+    }
+    level = envs.SGLANG_NPU_PROFILER_LEVEL.get()
+    if level not in levels:
+        logger.warning(
+            "Invalid SGLANG_NPU_PROFILER_LEVEL=%s, expected 0, 1 or 2. Using Level1.",
+            level,
+        )
+        level = 1
+
+    return profiler._ExperimentalConfig(
+        profiler_level=levels[level],
+        aic_metrics=(
+            profiler.AiCMetrics.AiCoreNone
+            if level == 0
+            else profiler.AiCMetrics.PipeUtilization
+        ),
+        **kwargs,
+    )
+
+
 def export_cuda_graph_capture_trace(prof_context, *, runner_name: str, tp_rank: int):
     """Persist a CUDA-graph capture profiler trace (chrome trace) to disk.
 
@@ -311,6 +337,9 @@ class _ProfilerTorch(_ProfilerConcreteBase):
         torchprof_activities = [
             activity_map[a] for a in self.activities if a in activity_map
         ]
+        profiler_kwargs = {}
+        if _is_npu and envs.SGLANG_NPU_PROFILER_LEVEL.is_set():
+            profiler_kwargs["experimental_config"] = build_npu_profiler_config()
 
         self.torch_profiler = torch.profiler.profile(
             activities=torchprof_activities,
@@ -323,6 +352,7 @@ class _ProfilerTorch(_ProfilerConcreteBase):
                 if not _is_npu
                 else torch_npu.profiler.tensorboard_trace_handler(self.output_dir)
             ),
+            **profiler_kwargs,
         )
         self.torch_profiler.start()
 

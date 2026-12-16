@@ -325,6 +325,8 @@ class Envs:
     SGLANG_PROFILE_WITH_STACK = EnvBool(True)
     SGLANG_PROFILE_RECORD_SHAPES = EnvBool(True)
     SGLANG_PROFILE_V2 = EnvBool(False)
+    # NPU /start_profile accepts 0, 1 or 2. V2 keeps torch_npu defaults when unset.
+    SGLANG_NPU_PROFILER_LEVEL = EnvInt(1)
     SGLANG_ENABLE_NVTX_SCHEDULER = EnvBoolWithAlias(
         False, deprecated_name="SGLANG_ENABLE_NVTX"
     )

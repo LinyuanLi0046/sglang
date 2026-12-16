@@ -1444,19 +1444,6 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
             and not force_serial_shared_expert
             and not use_welm_prefill_megamoe
             and envs.SGLANG_NPU_USE_MULTI_STREAM.get()
-            # Full MoE/whole-model mode serializes shared experts for Decode/Verify;
-            # mirror prefill and other multi-stream users retain their policy.
-            and not (
-                (
-                    self.npu_whole_model_enabled
-                    or envs.WELM_NPU_SUPERKERNEL_MOE.get() == 2
-                )
-                and forward_batch is not None
-                and (
-                    forward_batch.forward_mode.is_decode()
-                    or forward_batch.forward_mode.is_target_verify()
-                )
-            )
             and self.shared_expert is not None
             and hidden_states.shape[0] > 0
             and (moe_a2a_backend.is_none() or moe_a2a_backend.is_deepep())
@@ -1750,10 +1737,10 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
             if (
                 regional_local_compute
                 and self.shared_expert is not None
+                and not enable_npu_shared_alt_stream
                 and not (moe_a2a_backend.is_deepep() and hidden_states.shape[0] == 0)
             ):
-                # Start the new TP/local-EP scope at the router. Shared stays on
-                # this stream and inside the same scope, before EP communication.
+                # Multi-stream already launched the shared expert before TopK.
                 shared_output = shared_forward(hidden_states)
             with (
                 full_moe["router"].scope(exclude=True)

@@ -176,6 +176,15 @@ class WelmPrefillGraphAdapter:
             ):
                 return False
         t = self.runner._pad_to_bucket(n, self.runner.capture_num_tokens)
+        # Mixed chunks reuse the Prompt graph. An active decode-only DP rank
+        # rules out buckets captured with MegaMoE, even after padding to EXTEND.
+        megamoe = self.model.welm_megamoe
+        if (
+            megamoe is not None
+            and megamoe.rows_for_tokens(t)
+            and not megamoe.is_prompt(batch)
+        ):
+            return False
         return all(
             self.runner.backend.can_run(batch, key) for key in self._keys(t, batch)
         )

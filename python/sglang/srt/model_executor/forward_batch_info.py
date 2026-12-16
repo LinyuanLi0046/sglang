@@ -870,6 +870,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     global_num_tokens_padded_cpu: Optional[List[int]] = None
     # Scheduler trim decisions, kept separate from the final padded row geometry.
     welm_mirror_num_requests: Optional[List[int]] = None
+    welm_dp_prefill_tokens: int = 0
     welm_row_metadata: Optional[WelmLayerRowMetadata] = None
     # Each DP rank's rows from a late-layer row switch on; None on steps that skip
     # the exchange.
@@ -1219,6 +1220,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             can_run_dp_prefill_cuda_graph=batch.can_run_dp_prefill_cuda_graph,
             dp_prefill_cuda_graph_max_prefix_len=batch.dp_prefill_cuda_graph_max_prefix_len,
             welm_mirror_num_requests=getattr(batch, "welm_mirror_num_requests", None),
+            welm_dp_prefill_tokens=getattr(batch, "welm_dp_prefill_tokens", 0),
             global_forward_mode=batch.global_forward_mode,
             is_prefill_only=batch.is_prefill_only,
             beam=beam,

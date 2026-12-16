@@ -57,7 +57,7 @@ from sglang.srt.layers.vocab_parallel_embedding import (
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_context import get_attn_backend
 from sglang.srt.model_loader.weight_utils import default_weight_loader
-from sglang.srt.runtime_context import get_exec, get_parallel
+from sglang.srt.runtime_context import get_disagg, get_exec, get_parallel
 from sglang.srt.utils import is_npu
 from torch import nn
 from transformers import PretrainedConfig
@@ -80,6 +80,7 @@ if is_npu():
         write_mirror_kv,
     )
     from sglang.srt.hardware_backend.npu.utils import (
+        is_npu_arch35,
         process_shared_expert,
         wait_share_stream,
     )
@@ -594,6 +595,7 @@ class WelmMoE(nn.Module):
         )
         self.shared_expert = None
         self.shared_expert_gate = None
+        self.prefill_megamoe = None
         if config.shared_expert_intermediate_size:
             self.shared_expert = WelmSharedExpert(
                 config,
@@ -638,16 +640,26 @@ class WelmMoE(nn.Module):
         mode,
         *,
         disable_shared_overlap=False,
+        megamoe_layout=None,
         local_slice=None,
         final_residual=None,
     ):
         if mode == "standard" and not hidden.shape[0]:
             return hidden
+        fused = megamoe_layout is not None and self.prefill_megamoe is not None
+        if fused:
+            # The custom collective needs equal shard sizes even on idle ranks.
+            megamoe_rows, padding = megamoe_layout
+            local_rows = hidden.shape[0]
+            hidden = _pad_rows(hidden, megamoe_rows)
+            if padding is not None:
+                hidden = hidden.masked_fill(padding, 0)
         overlap_shared = (
             self.use_multi_stream
             and self.shared_expert is not None
             and hidden.shape[0] > 0
             and not disable_shared_overlap
+            and not fused
         )
         shared = logits = None
         if hidden.shape[0]:
@@ -657,6 +669,10 @@ class WelmMoE(nn.Module):
                 shared_input = hidden.clone()
                 shared = process_shared_expert(shared_input, self._forward_shared_expert)
         topk = self.topk(hidden, logits)
+        if fused:
+            return self.prefill_megamoe(
+                hidden, topk.topk_ids, topk.topk_weights.bfloat16()
+            )[:local_rows]
         if overlap_shared and mode == "prefill":
             # Launch after TopK to overlap AllGather, which only reads local rows.
             shared = process_shared_expert(hidden, self._forward_shared_expert)
@@ -1078,6 +1094,19 @@ class WelmModel(nn.Module):
             for i in range(config.num_hidden_layers)
         )
         self.norm = WelmV4FusedRMSNorm(config.hidden_size, config.rms_norm_eps)
+        self.welm_megamoe = None
+        if (
+            self.ep
+            and envs.WELM_NPU_USE_MEGAMOE.get()
+            and self.norm.weight.dtype == torch.bfloat16
+            and get_disagg().disaggregation_mode != "decode"
+            and is_npu_arch35()
+        ):
+            from sglang.srt.hardware_backend.npu.moe.welm_megamoe import (
+                WelmPrefillMegaMoE,
+            )
+
+            self.welm_megamoe = WelmPrefillMegaMoE(self)
 
     def supports_mirror_prefill(self, runner):
         """Whether this runner supports WeLM two-graph prefill."""
@@ -1205,6 +1234,11 @@ class WelmModel(nn.Module):
         if row_metadata is None:
             raise RuntimeError(
                 "WeLM row metadata must be prepared before model forward"
+            )
+        megamoe_layout = None
+        if self.welm_megamoe is not None and group_extend and not mirror_phase:
+            megamoe_layout = self.welm_megamoe.prefill_layout(
+                forward_batch, prefill_graph
             )
 
         if mirror_phase:
@@ -1336,6 +1370,7 @@ class WelmModel(nn.Module):
                         hidden,
                         mode,
                         disable_shared_overlap=self.prefill_mode != "allgather",
+                        megamoe_layout=megamoe_layout,
                     )
             else:
                 hidden = layer.mlp(
@@ -1393,6 +1428,10 @@ class WeLMV4MoeForCausalLM(nn.Module):
             use_attn_tp_group=get_parallel().enable_dp_lm_head,
         )
         self.logits_processor = WelmLogitsProcessor(config)
+
+    def precompile_kernels_after_loading(self):
+        if self.model.welm_megamoe is not None:
+            self.model.welm_megamoe.prepare()
 
     @property
     def start_layer(self):

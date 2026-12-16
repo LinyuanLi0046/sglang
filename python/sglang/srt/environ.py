@@ -1386,6 +1386,9 @@ class Envs:
     SGLANG_NPU_USE_MULTI_STREAM = EnvBool(False)
     # WeLM QKV/router weight prefetch for decode and Mirror layers.
     SGLANG_NPU_WELMV4_WEIGHT_PREFETCH = EnvBool(False)
+    # WeLM EP prefill, measured in padded rows before attention TP sharding.
+    WELM_NPU_USE_MEGAMOE = EnvBool(False)
+    WELM_NPU_MEGAMOE_PREFILL_TOKEN_THRESHOLD = EnvInt(128)
     # Kimi-K3 attention-TP shared experts: overlap AG / MLP / RS with the
     # routed front / DeepEP dispatch / routed GEMMs, respectively.
     SGLANG_NPU_FINE_GRAINED_MOE_DUAL_STREAM = EnvBool(False)

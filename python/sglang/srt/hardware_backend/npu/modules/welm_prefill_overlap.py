@@ -32,7 +32,7 @@ def _chunk_slices(local_rows, tp, min_tokens, max_chunks, tile_rows):
     return tuple(zip(cuts, cuts[1:]))
 
 
-class PrefillPlan(NamedTuple):
+class PrefillOverlapPlan(NamedTuple):
     group: GroupCoordinator
     rows: int
     buffers: dict[str, torch.Tensor]
@@ -127,7 +127,7 @@ class WelmPrefillOverlap:
 
         if not (ag_slices or gate_stream is not None or rs_slices or hcom):
             return None
-        return PrefillPlan(
+        return PrefillOverlapPlan(
             self.group, rows, buffers, ag_slices, gate_stream, rs_slices, hcom
         )
 
@@ -170,7 +170,7 @@ def _receive(plan, name, send):
     return plan.buffers[name][:rows]
 
 
-def gather_qkv_inputs(plan: PrefillPlan, hidden):
+def gather_qkv_inputs(plan: PrefillOverlapPlan, hidden):
     """Submit every QKV AG and then Gate before waiting for the first chunk."""
     group = plan.group.device_group
     tp = plan.group.world_size
@@ -222,7 +222,7 @@ def gather_qkv_inputs(plan: PrefillPlan, hidden):
     return ready_inputs(), gate_input
 
 
-def project_and_reduce_scatter(plan: PrefillPlan, proj, x):
+def project_and_reduce_scatter(plan: PrefillOverlapPlan, proj, x):
     tp = plan.group.world_size
     if plan.hcom:
         return torch_npu.npu_mm_reduce_scatter_base(

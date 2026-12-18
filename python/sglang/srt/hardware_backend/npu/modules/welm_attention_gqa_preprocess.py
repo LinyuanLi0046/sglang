@@ -11,7 +11,7 @@ import torch_npu
 from sglang.kernels.welm_kernels_npu.norm import mmq_style_k_rms_norm
 from sglang.srt.hardware_backend.npu.modules.welm_prefill_overlap import (
     GateInput,
-    PrefillPlan,
+    PrefillOverlapPlan,
     gather_qkv_inputs,
 )
 from sglang.srt.layers.layer_boundary.adapters.attention import attn_tp_gather
@@ -651,7 +651,7 @@ def _contiguous_positions(attention, batch, rows):
 
 
 def prepare_prefill_qkv_overlap(
-    attention, positions, hidden, batch, mirror_kv, plan: PrefillPlan
+    attention, positions, hidden, batch, mirror_kv, plan: PrefillOverlapPlan
 ) -> Tuple[QkvResult, GateInput]:
     if _can_fuse_prefill(attention, hidden, batch):
         buffers = _get_kv_cache_and_slots(attention, batch)

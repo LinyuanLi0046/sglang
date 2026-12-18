@@ -41,15 +41,20 @@ def _mega_moe_ops():
     return mega_moe, get_symm_buffer_for_mega_moe
 
 
-def _get_symm_buffer(layer, x, config, state, quant_mode, quant_dtype):
-    """Return the process group's symmetric EP buffer, creating it once.
+def get_mega_moe_buffer(group, device, create_buffer, **kwargs):
+    """Register peermem once per EP group and let the NPU platform own teardown."""
+    buffers = get_buffer(_BUFFER_NAME, dict)
+    if group not in buffers:
+        backend = group._get_backend(device)
+        rank = torch.distributed.get_rank(group)
+        if not backend.get_hccl_comm_name(rank, init_comm=True):
+            raise RuntimeError("Failed to initialize the MegaMoE EP communicator")
+        buffers[group] = create_buffer(group, **kwargs)
+    return buffers[group]
 
-    The provider registers peermem once per process group, so a group owns
-    exactly one buffer: the dispatcher unifies the prefill/decode capacity and
-    the expert and quantization geometry is fixed at model load. The group is
-    therefore the buffer identity. The resolved buffer is memoized on the
-    layer's dispatcher so the forward path does not rebuild it per layer.
-    """
+
+def _get_symm_buffer(layer, x, config, state, quant_mode, quant_dtype):
+    """Memoize the group's buffer on each dispatcher for the forward path."""
     dispatcher = getattr(layer, "dispatcher", None)
     buffer = getattr(dispatcher, "_mega_moe_symm_buffer", None)
     if buffer is not None:
@@ -57,28 +62,19 @@ def _get_symm_buffer(layer, x, config, state, quant_mode, quant_dtype):
 
     _, get_symm_buffer_for_mega_moe = _mega_moe_ops()
 
-    buffers = get_buffer(_BUFFER_NAME, dict)
-    topk = state.topk_ids.shape[1]
-    capacity = state.buffer_capacity
-    buffer = buffers.get(state.group)
-    if buffer is None:
-        # The CANN provider looks up an initialized HCCL communicator.
-        backend = state.group._get_backend(x.device)
-        rank = torch.distributed.get_rank(state.group)
-        if not backend.get_hccl_comm_name(rank, init_comm=True):
-            raise RuntimeError("Failed to initialize the MegaMoE EP communicator")
-        buffer = get_symm_buffer_for_mega_moe(
-            state.group,
-            num_experts=config.num_experts,
-            num_max_tokens_per_rank=capacity,
-            num_topk=topk,
-            hidden=config.hidden_size,
-            intermediate_hidden=config.intermediate_size_per_partition,
-            max_recv_token_num=0,
-            dispatch_quant_mode=quant_mode,
-            dispatch_quant_out_dtype=quant_dtype,
-        )
-        buffers[state.group] = buffer
+    buffer = get_mega_moe_buffer(
+        state.group,
+        x.device,
+        get_symm_buffer_for_mega_moe,
+        num_experts=config.num_experts,
+        num_max_tokens_per_rank=state.buffer_capacity,
+        num_topk=state.topk_ids.shape[1],
+        hidden=config.hidden_size,
+        intermediate_hidden=config.intermediate_size_per_partition,
+        max_recv_token_num=0,
+        dispatch_quant_mode=quant_mode,
+        dispatch_quant_out_dtype=quant_dtype,
+    )
     if dispatcher is not None:
         dispatcher._mega_moe_symm_buffer = buffer
     return buffer

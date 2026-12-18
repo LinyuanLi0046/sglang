@@ -1104,7 +1104,7 @@ class NPUUnquantMoEMethod(_NPUMoEMethodBase):
         ):
             # fused_op owns the per-expert list; the grouped-matmul copy is dead.
             release_mega_moe_stacked_weight(layer, weight_prefix)
-        else:
+        elif not getattr(layer, "npu_keep_weights_nd", False):
             weight.data = npu_format_cast(weight)
 
         if weight_prefix == "w13":
@@ -1216,7 +1216,8 @@ class NPUMXFP8MoEMethod(_NPUMoEMethodBase):
         # llm/probe_mxfp8_moe_nz.py): +1.4% decode, +3.8% prefill against a 0.2-
         # 0.3% noise floor, bit-identical outputs. Set
         # SGLANG_NPU_DISABLE_ACL_FORMAT_WEIGHT to fall back to plain ND.
-        weight = npu_format_cast(weight)
+        if not getattr(layer, "npu_keep_weights_nd", False):
+            weight = npu_format_cast(weight)
 
         # Both paths hand the grouped matmul weight [E, K, N] and scale
         # [E, K//64, N, 2] as strided transpose views — DO NOT call

@@ -159,6 +159,7 @@ class TestDPBalanceStats(CustomTestCase):
                 "get_parallel",
                 return_value=SimpleNamespace(
                     num_dp_ranks=2,
+                    attn_dp_enabled=True,
                     attn_tp_size=1,
                     attn_cp_size=1,
                     tp_group=SimpleNamespace(
@@ -501,6 +502,7 @@ class TestDPShutdownVote(CustomTestCase):
                 return_value=SimpleNamespace(
                     num_dp_ranks=2,
                     attn_dp_size=2,
+                    attn_dp_enabled=True,
                     pp_size=1,
                     attn_tp_size=1,
                     attn_cp_size=1,
@@ -640,6 +642,7 @@ class TestDPStepCounter(CustomTestCase):
                 return_value=SimpleNamespace(
                     num_dp_ranks=num_dp_ranks,
                     attn_dp_size=attn_dp_size,
+                    attn_dp_enabled=attn_dp_size > 1,
                     pp_size=pp_size,
                     attn_tp_size=1,
                     attn_cp_size=1,

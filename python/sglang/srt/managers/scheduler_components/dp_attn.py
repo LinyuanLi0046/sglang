@@ -376,11 +376,10 @@ class MLPSyncBatchInfo:
 
 def _local_mirror_num_requests(
     local_batch: Optional[ScheduleBatch],
-    model_runner: ModelRunner,
+    layer_model,
     num_tokens: int,
 ) -> Optional[int]:
-    model = getattr(model_runner, "model", None)
-    if not getattr(getattr(model, "model", None), "has_mirror_tail", False):
+    if not getattr(layer_model, "has_mirror_tail", False):
         return None
     if (
         local_batch is not None
@@ -822,8 +821,9 @@ def prepare_mlp_sync_batch_raw(
             local_forward_mode=local_forward_mode,
         )
     skip_all_gather = should_skip_scheduler_all_gather(num_dp_ranks)
+    layer_model = getattr(getattr(model_runner, "model", None), "model", None)
     mirror_num_requests = _local_mirror_num_requests(
-        local_batch, model_runner, num_tokens
+        local_batch, layer_model, num_tokens
     )
     welm_graph = (
         getattr(prefill_graph_runner, "welm_prefill_graph", None)
@@ -949,11 +949,15 @@ def prepare_mlp_sync_batch_raw(
     # Set on `local_batch`, not `batch_to_gather`: for PREBUILT batches the
     # scheduler's `last_batch` is the prebuilt batch, not its inner idle batch.
     if local_batch is not None and metadata_ready:
+        modes = mlp_sync_info.tp0_info_cpu[:, 5].tolist()
         local_batch.recv_skipper_forward_mode = (
-            SchedulerRecvSkipper.derive_forward_mode(
-                mlp_sync_info.tp0_info_cpu[:, 5].tolist()
-            )
+            SchedulerRecvSkipper.derive_forward_mode(modes)
         )
+        megamoe = getattr(layer_model, "welm_megamoe", None)
+        if megamoe is not None and parallel.attn_dp_enabled:
+            batch_to_gather.welm_dp_prefill_tokens = megamoe.dp_prefill_tokens(
+                modes, mlp_sync_info.global_num_tokens
+            )
 
     if _ENABLE_METRICS_DP_ATTENTION and local_batch is not None:
         local_batch.dp_cooperation_info = mlp_sync_info.dp_cooperation_info

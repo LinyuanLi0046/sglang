@@ -1386,6 +1386,9 @@ class Envs:
     SGLANG_NPU_USE_MULTI_STREAM = EnvBool(False)
     # WeLM QKV/router weight prefetch for decode and Mirror layers.
     SGLANG_NPU_WELMV4_WEIGHT_PREFETCH = EnvBool(False)
+    # WeLM EP prefill, measured in padded rows before attention TP sharding.
+    WELM_NPU_USE_MEGAMOE = EnvBool(False)
+    WELM_NPU_MEGAMOE_PREFILL_TOKEN_THRESHOLD = EnvInt(128)
     # WeLM prefill chunks count gathered rows. An unset SWA value inherits
     # its Full setting. MAX_CHUNKS < 2 disables only the manual pipeline.
     SGLANG_NPU_PREFILL_AG_FUSED_QKV_MIN_CHUNK_TOKENS = EnvInt(1024)

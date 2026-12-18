@@ -640,20 +640,17 @@ class WelmMoE(nn.Module):
         mode,
         *,
         disable_shared_overlap=False,
-        megamoe_layout=None,
+        megamoe_rows=0,
         local_slice=None,
         final_residual=None,
     ):
         if mode == "standard" and not hidden.shape[0]:
             return hidden
-        fused = megamoe_layout is not None and self.prefill_megamoe is not None
+        fused = megamoe_rows > 0 and self.prefill_megamoe is not None
         if fused:
             # The custom collective needs equal shard sizes even on idle ranks.
-            megamoe_rows, padding = megamoe_layout
             local_rows = hidden.shape[0]
             hidden = _pad_rows(hidden, megamoe_rows)
-            if padding is not None:
-                hidden = hidden.masked_fill(padding, 0)
         overlap_shared = (
             self.use_multi_stream
             and self.shared_expert is not None
@@ -1235,11 +1232,9 @@ class WelmModel(nn.Module):
             raise RuntimeError(
                 "WeLM row metadata must be prepared before model forward"
             )
-        megamoe_layout = None
+        megamoe_rows = 0
         if self.welm_megamoe is not None and group_extend and not mirror_phase:
-            megamoe_layout = self.welm_megamoe.prefill_layout(
-                forward_batch, prefill_graph
-            )
+            megamoe_rows = self.welm_megamoe.prefill_rows(forward_batch, prefill_graph)
 
         if mirror_phase:
             # The prompt already normalized and gathered the first consumer input.
@@ -1370,7 +1365,7 @@ class WelmModel(nn.Module):
                         hidden,
                         mode,
                         disable_shared_overlap=self.prefill_mode != "allgather",
-                        megamoe_layout=megamoe_layout,
+                        megamoe_rows=megamoe_rows,
                     )
             else:
                 hidden = layer.mlp(

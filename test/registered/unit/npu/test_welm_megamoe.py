@@ -6,6 +6,7 @@ from unittest.mock import Mock, patch
 
 import torch
 from sglang.srt.hardware_backend.npu.moe import welm_megamoe
+from sglang.srt.model_executor.cuda_graph_config import PhaseConfig
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
     use_breakable_capture_recorder,
@@ -21,7 +22,6 @@ class TestWelmMegaMoE(CustomTestCase):
         from sglang.srt.models import welmv4
 
         hidden = torch.ones(2, 4, dtype=torch.bfloat16)
-        layout = (2, None)
         calls = Mock()
         calls.topk.return_value = SimpleNamespace(
             topk_ids=torch.zeros(2, 1, dtype=torch.int32),
@@ -42,18 +42,16 @@ class TestWelmMegaMoE(CustomTestCase):
         )
         # A batch can miss the threshold or a single layer can lack fused weights.
         overlap = ["topk", "overlap", "shared", "routed", "wait"]
-        for op, batch_layout, disable, expected in (
-            (calls.fused, layout, False, ["topk", "fused"]),
-            (calls.fused, None, False, overlap),
-            (None, layout, False, overlap),
-            (None, layout, True, ["topk", "routed", "shared"]),
+        for op, rows, disable, expected in (
+            (calls.fused, 2, False, ["topk", "fused"]),
+            (calls.fused, 0, False, overlap),
+            (None, 2, False, overlap),
+            (None, 2, True, ["topk", "routed", "shared"]),
         ):
             mlp.prefill_megamoe = op
             calls.reset_mock()
             with (
-                self.subTest(
-                    bound=op is not None, layout=batch_layout, disable=disable
-                ),
+                self.subTest(bound=op is not None, rows=rows, disable=disable),
                 patch.object(torch, "mm"),
                 patch.object(torch, "get_device_module"),
                 patch.object(torch.Tensor, "record_stream"),
@@ -67,7 +65,7 @@ class TestWelmMegaMoE(CustomTestCase):
                     hidden,
                     "prefill",
                     disable_shared_overlap=disable,
-                    megamoe_layout=batch_layout,
+                    megamoe_rows=rows,
                 )
                 self.assertEqual([call[0] for call in calls.method_calls], expected)
                 if expected == overlap:
@@ -159,47 +157,36 @@ class TestWelmMegaMoE(CustomTestCase):
             first_mirror=1,
         )
         with (
+            patch.object(welm_megamoe, "get_exec") as get_exec,
             patch.object(welm_megamoe, "max_prefill_buffer_tokens", return_value=256),
             welm_megamoe.envs.WELM_NPU_MEGAMOE_PREFILL_TOKEN_THRESHOLD.override(128),
         ):
+            get_exec.return_value.graph.cuda_graph_config.prefill = PhaseConfig()
             return welm_megamoe.WelmPrefillMegaMoE(model)
 
-    def test_mixed_prefill_keeps_decode_tail_before_padding(self):
+    def test_mixed_prefill_uses_padded_width(self):
         runtime = self._make_runtime(dp=1)
-        # The last TP shard contains 62 prompt rows, one decode row and one pad.
         batch = SimpleNamespace(
             logical_forward_mode=ForwardMode.MIXED,
-            welm_row_metadata=SimpleNamespace(
-                normal=SimpleNamespace(max_rows=64, residual_slice=slice(64, 128))
-            ),
-            global_num_token_non_padded_cpu=127,
-            input_ids=torch.zeros(128, dtype=torch.long),
+            welm_row_metadata=SimpleNamespace(normal=SimpleNamespace(max_rows=64)),
         )
-        graph = SimpleNamespace(
-            storage=SimpleNamespace(seqused_q=torch.tensor([126, 1]))
-        )
-        for context in (None, graph):
-            rows, padding = runtime.prefill_layout(batch, context)
-            self.assertEqual(rows, 64)
-            self.assertEqual(padding.flatten().tolist(), [False] * 63 + [True])
+        for context in (None, object()):
+            self.assertEqual(runtime.prefill_rows(batch, context), 64)
         for mode in (ForwardMode.DECODE, ForwardMode.TARGET_VERIFY):
             batch.logical_forward_mode = mode
-            self.assertIsNone(runtime.prefill_layout(batch, None))
+            self.assertEqual(runtime.prefill_rows(batch, None), 0)
 
     def test_idle_rank_uses_common_prefill_width(self):
         runtime = self._make_runtime(dp=2)
         batch = SimpleNamespace(
             logical_forward_mode=ForwardMode.IDLE,
-            welm_row_metadata=SimpleNamespace(
-                normal=SimpleNamespace(max_rows=0, residual_slice=slice(0, 0))
-            ),
-            global_num_token_non_padded_cpu=0,
+            welm_row_metadata=SimpleNamespace(normal=SimpleNamespace(max_rows=0)),
             welm_dp_prefill_tokens=128,
         )
-        self.assertEqual(runtime.prefill_layout(batch, None), (64, None))
+        self.assertEqual(runtime.prefill_rows(batch, None), 64)
         for tokens in (0, 126, 257):
             batch.welm_dp_prefill_tokens = tokens
-            self.assertIsNone(runtime.prefill_layout(batch, None))
+            self.assertEqual(runtime.prefill_rows(batch, None), 0)
 
 
 if __name__ == "__main__":

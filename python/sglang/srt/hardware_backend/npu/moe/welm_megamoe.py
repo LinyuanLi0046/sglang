@@ -9,8 +9,10 @@ from sglang.srt.hardware_backend.npu.moe.mega_moe import (
     _arch35_expert_args,
     get_mega_moe_buffer,
 )
+from sglang.srt.layers.dp_attention import get_cuda_graph_max_batch_size
+from sglang.srt.model_executor.cuda_graph_config import Backend
 from sglang.srt.model_executor.forward_mode import ForwardMode
-from sglang.srt.runtime_context import get_schedule, max_prefill_buffer_tokens
+from sglang.srt.runtime_context import get_exec, get_schedule, max_prefill_buffer_tokens
 from sglang.srt.utils.common import ceil_div
 
 logger = logging.getLogger(__name__)
@@ -56,6 +58,10 @@ class WelmPrefillMegaMoE:
         self.dp = model.parallel.attn_dp_size
         self.threshold = envs.WELM_NPU_MEGAMOE_PREFILL_TOKEN_THRESHOLD.get()
         tokens = max_prefill_buffer_tokens() or get_schedule().max_prefill_tokens
+        # Explicit Prompt buckets can exceed the eager chunk size.
+        prefill = get_exec().graph.cuda_graph_config.prefill
+        if prefill.backend != Backend.DISABLED and prefill.bs:
+            tokens = max(tokens, get_cuda_graph_max_batch_size(max(prefill.bs)))
         self.capacity = min(_MAX_TOKENS_PER_RANK, ceil_div(tokens, self.tp))
         self.mlps = []
         dispatch_dtype = None
@@ -151,25 +157,12 @@ class WelmPrefillMegaMoE:
             return 0
         return rows
 
-    def prefill_layout(self, batch, prefill_graph):
+    def prefill_rows(self, batch, prefill_graph):
         geometry = batch.welm_row_metadata.normal
         tokens = geometry.max_rows * self.tp
         if prefill_graph is None:
             if not self.is_prompt(batch):
-                return None
+                return 0
             if self.dp > 1:
                 tokens = max(tokens, batch.welm_dp_prefill_tokens)
-        rows = self.rows_for_tokens(tokens)
-        if not rows:
-            return None
-        # Graph buckets can contain stale FlashAttention rows. Compute one mask
-        # from live request lengths on replay, before any layer routes padding.
-        if prefill_graph is not None:
-            valid = prefill_graph.storage.seqused_q.sum()
-        else:
-            valid = batch.global_num_token_non_padded_cpu
-            if valid is None or valid >= geometry.residual_slice.stop:
-                return rows, None
-        start = geometry.residual_slice.start
-        indices = torch.arange(start, start + rows, device=batch.input_ids.device)
-        return rows, (indices >= valid).unsqueeze(1)
+        return self.rows_for_tokens(tokens)

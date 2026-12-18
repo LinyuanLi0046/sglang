@@ -31,9 +31,12 @@ class NpuCompileConfig:
 
     @classmethod
     def from_env(cls):
+        super_kernel = envs.SGLANG_NPU_ENABLE_SUPERKERNEL.get()
+        early_start = super_kernel and envs.SGLANG_NPU_SUPERKERNEL_EARLY_START.get()
         return cls(
             static_kernel=envs.SGLANG_NPU_ENABLE_STATIC_KERNEL.get(),
-            super_kernel=envs.SGLANG_NPU_ENABLE_SUPERKERNEL.get(),
+            super_kernel=super_kernel,
+            super_kernel_options=(("early_start", 1),) if early_start else (),
         )
 
 
@@ -303,7 +306,7 @@ def prepare_npu_compile_regions(model, config: NpuCompileConfig, *, whole_model=
                 torch.npu.NPUGraph.super_kernel_optimize
             ).parameters:
                 raise RuntimeError(
-                    "WeLM full MoE requires torch_npu "
+                    "SuperKernel optimization options require torch_npu "
                     "NPUGraph.super_kernel_optimize(optimize_options=...)"
                 )
     if whole_model:

@@ -238,6 +238,29 @@ class TestNpuRegionalCapture(unittest.TestCase):
         with patch.object(cb.NpuCompileConfig, "from_env", return_value=config):
             return self.backend_class(self.runner)
 
+    def test_early_start_preserves_model_options_at_compile_and_capture(self):
+        model = self.runner.model_runner.model
+        model.npu_super_kernel_options = (("auto_op_parallel", 1),)
+        with patch.dict(
+            os.environ,
+            SGLANG_NPU_ENABLE_STATIC_KERNEL="1",
+            SGLANG_NPU_ENABLE_SUPERKERNEL="1",
+        ):
+            os.environ.pop("SGLANG_NPU_SUPERKERNEL_EARLY_START", None)
+            backend = self.backend_class(self.runner)
+            expected = {"early_start": 1, "auto_op_parallel": 1}
+            config = self.backend_factory.call_args.args[0]
+            self.assertEqual(dict(config.super_kernel_options), expected)
+            key = type("Key", (), {"size": 1})()
+            backend.capture_one(key, lambda: self.region(2))
+            self.assertEqual(backend._graphs[key].optimize_options, expected)
+
+            os.environ["SGLANG_NPU_SUPERKERNEL_EARLY_START"] = "0"
+            self.assertEqual(cb.NpuCompileConfig.from_env().super_kernel_options, ())
+            os.environ["SGLANG_NPU_SUPERKERNEL_EARLY_START"] = "1"
+            os.environ["SGLANG_NPU_ENABLE_SUPERKERNEL"] = "0"
+            self.assertEqual(cb.NpuCompileConfig.from_env().super_kernel_options, ())
+
     def test_static_and_superkernel_capture_replay_and_bucket_fallback(self):
         for super_kernel in (False, True):
             with self.subTest(super_kernel=super_kernel):

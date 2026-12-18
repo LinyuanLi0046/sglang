@@ -95,8 +95,9 @@ class NPUCudaGraphBackend(BaseCudaGraphBackend):
                 initialize(capture_forward_mode=cuda_graph_runner.capture_forward_mode)
             self._compile_config = replace(
                 self._compile_config,
-                super_kernel_options=getattr(
-                    model_runner.model, "npu_super_kernel_options", ()
+                super_kernel_options=(
+                    *self._compile_config.super_kernel_options,
+                    *getattr(model_runner.model, "npu_super_kernel_options", ()),
                 ),
             )
             if self._whole_model:

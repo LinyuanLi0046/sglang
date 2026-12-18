@@ -650,6 +650,8 @@ class Envs:
     # NPU graph compilation: explicit regions or opted-in whole-model compile.
     SGLANG_NPU_ENABLE_STATIC_KERNEL = EnvBool(False)
     SGLANG_NPU_ENABLE_SUPERKERNEL = EnvBool(False)
+    # Applies to both regional and whole-model SuperKernel compilation.
+    SGLANG_NPU_SUPERKERNEL_EARLY_START = EnvBool(True)
     # WeLM regional compilation; require SGLANG_NPU_ENABLE_STATIC_KERNEL.
     # Only selected target Decode/Verify graph buckets use these regions.
     # Ignored for the target when --enable-torch-compile selects the whole decoder.

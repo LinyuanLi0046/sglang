@@ -533,6 +533,16 @@ class _SelectExpertsSinglePassGatherer(_LayerBasedGpuSinglePassGatherer):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs, enable_global_physical_experts=True)
 
+    def on_forward_pass_start(self, forward_batch: ForwardBatch):
+        # Host metadata before graph padding, no device read or per-layer logging.
+        self._route_mode = forward_batch.forward_mode.name
+        self._route_live_bs = int(forward_batch.batch_size)
+
+    def collect(self) -> Dict:
+        data = super().collect()
+        data.update(route_mode=self._route_mode, route_live_bs=self._route_live_bs)
+        return data
+
     # can optimize (e.g. fuse / compile)
     def on_select_experts(self, layer_idx: int, topk_ids: torch.Tensor):
         topk_ids = topk_ids.flatten()

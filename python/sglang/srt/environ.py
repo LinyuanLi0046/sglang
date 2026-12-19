@@ -1389,6 +1389,14 @@ class Envs:
     # WeLM EP prefill, measured in padded rows before attention TP sharding.
     WELM_NPU_USE_MEGAMOE = EnvBool(False)
     WELM_NPU_MEGAMOE_PREFILL_TOKEN_THRESHOLD = EnvInt(128)
+    # WeLM prefill chunks count gathered rows. An unset SWA value inherits
+    # its Full setting. MAX_CHUNKS < 2 disables only the manual pipeline.
+    SGLANG_NPU_PREFILL_AG_FUSED_QKV_MIN_CHUNK_TOKENS = EnvInt(1024)
+    SGLANG_NPU_PREFILL_AG_FUSED_QKV_MAX_CHUNKS = EnvInt(0)
+    SGLANG_NPU_PREFILL_AG_FUSED_QKV_SWA_MIN_CHUNK_TOKENS = EnvInt(None)
+    SGLANG_NPU_PREFILL_AG_FUSED_QKV_SWA_MAX_CHUNKS = EnvInt(None)
+    SGLANG_NPU_PREFILL_OPROJ_RS_PIPELINE_MIN_CHUNK_TOKENS = EnvInt(1024)
+    SGLANG_NPU_PREFILL_OPROJ_RS_PIPELINE_MAX_CHUNKS = EnvInt(0)
     # Kimi-K3 attention-TP shared experts: overlap AG / MLP / RS with the
     # routed front / DeepEP dispatch / routed GEMMs, respectively.
     SGLANG_NPU_FINE_GRAINED_MOE_DUAL_STREAM = EnvBool(False)

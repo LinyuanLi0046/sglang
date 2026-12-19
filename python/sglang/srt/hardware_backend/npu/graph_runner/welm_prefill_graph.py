@@ -66,6 +66,9 @@ class WelmPrefillGraphAdapter:
             )
         # The first Prompt warmup establishes the actual norm/residual dtypes.
         self.hidden = self.residual = None
+        # The largest Prompt warms up first. Keep its AG receive arenas alive
+        # across all smaller captures and isolated from eager forwards.
+        self.overlap_buffers = {}
         self.metadata = {}
         geometries = {False: set(), True: set()}
         for layer in self.model.layers:

@@ -270,9 +270,10 @@ class PenaltyStatePool:
             row[: len(p.stop_token_ids)] = p.stop_token_ids
         history_indices_cpu = np.fromiter(self.pending_init, np.int64, len(histories))
         segments = [
+            # Keep the IndexPutV2 source aligned for 16-byte loads on Ascend.
+            stop_token_ids_cpu,
             np.fromiter(self.pending_params, np.int64, len(params)),
             values_cpu,
-            stop_token_ids_cpu,
             history_indices_cpu,
             np.asarray(lens_cpu, dtype=np.int64),
             np.repeat(history_indices_cpu, lens_cpu),
@@ -305,9 +306,9 @@ class PenaltyStatePool:
             self.device,
         )
         (
+            stop_token_ids,
             param_indices,
             values,
-            stop_token_ids,
             history_indices,
             lens,
             replay_indices,

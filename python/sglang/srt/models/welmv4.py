@@ -1614,6 +1614,7 @@ class WeLMV4MoeForCausalLM(nn.Module):
                 pair(left.bias, right.bias) if right.bias is not None else (None, None)
             )
             if source.is_mx:
+                attn_tp_size = self.model.parallel.attn_tp_size
                 ss, cs = pair(left.weight_scale, right.weight_scale)
                 for proj, weight, scale, bias, parts in (
                     (left, sw, ss, sb, [source.q_size] + [source.kv_size] * 4),
@@ -1625,7 +1626,7 @@ class WeLMV4MoeForCausalLM(nn.Module):
                         proj.bias = nn.Parameter(bias, requires_grad=False)
                     proj.output_partition_sizes = parts
                     proj.output_size_per_partition = sum(parts)
-                    proj.output_sizes = [n * proj.tp_size for n in parts]
+                    proj.output_sizes = [n * attn_tp_size for n in parts]
                     proj.output_size = sum(proj.output_sizes)
                 source._kv_mirror_mxfp8_source_projection = True
             else:

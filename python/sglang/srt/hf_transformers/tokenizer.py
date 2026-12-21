@@ -57,6 +57,13 @@ _RESTORE_RAW_BACKEND_COMPONENT_TOKENIZER_CLASSES = {
     "WeLMV3Tokenizer",
     "WeLMV3TokenizerFast",
 }
+_RAW_BACKEND_COMPONENTS = (
+    "model",
+    "normalizer",
+    "pre_tokenizer",
+    "post_processor",
+    "decoder",
+)
 
 
 def _load_tokenizer_by_declared_class(tokenizer_name, *args, **kwargs):
@@ -270,6 +277,43 @@ def _resolve_tokenizers_backend(tokenizer_name, *args, **common_kwargs):
 # ---------------------------------------------------------------------------
 
 
+class _FastokensComponentError(RuntimeError):
+    """The HF loading retry cannot guarantee recovery of the original BPE rules."""
+
+
+def _is_fastokens_backend(backend):
+    return type(backend).__module__.partition(".")[0] == "fastokens"
+
+
+def _restore_fastokens_backend_components(tokenizer, raw, model_name_or_path):
+    """Rebuild the shim because fastokens ignores several component setters."""
+    backend = tokenizer._tokenizer
+    # Keep HF's live added tokens, truncation and padding. The full model
+    # comparison also catches missing numeric merges in Qwen2-backed WeLM.
+    config = json.loads(backend.to_str())
+    raw_config = json.loads(raw.to_str())
+    restored = []
+    for attr in _RAW_BACKEND_COMPONENTS:
+        if config.get(attr) != raw_config.get(attr):
+            config[attr] = raw_config.get(attr)
+            restored.append(attr)
+    if not restored:
+        return
+
+    rebuilt = type(backend).from_str(
+        json.dumps(config, ensure_ascii=False),
+        **getattr(backend, "_pcre2_options", {}),
+    )
+    rebuilt.encode_special_tokens = backend.encode_special_tokens
+    tokenizer._tokenizer = rebuilt
+    logger.info(
+        "Restored fastokens tokenizer backend components for %s "
+        "from tokenizer.json: %s",
+        model_name_or_path,
+        ", ".join(restored),
+    )
+
+
 def _fix_v5_tokenizer_components(tokenizer, model_name_or_path, revision=None):
     """Fix pre_tokenizer/decoder when a v5 tokenizer class overwrites them.
 
@@ -320,14 +364,19 @@ def _fix_v5_tokenizer_components(tokenizer, model_name_or_path, revision=None):
         return repr(loaded) != repr(expected)
 
     if tokenizer_class in _RESTORE_RAW_BACKEND_COMPONENT_TOKENIZER_CLASSES:
+        if _is_fastokens_backend(backend):
+            try:
+                _restore_fastokens_backend_components(
+                    tokenizer, raw, model_name_or_path
+                )
+            except Exception as e:
+                raise _FastokensComponentError(
+                    f"Failed to restore fastokens components for {model_name_or_path}"
+                ) from e
+            return
+
         restored = []
-        for attr in (
-            "model",
-            "normalizer",
-            "pre_tokenizer",
-            "post_processor",
-            "decoder",
-        ):
+        for attr in _RAW_BACKEND_COMPONENTS:
             loaded_component = getattr(backend, attr, None)
             raw_component = getattr(raw, attr, None)
             if not _component_changed(loaded_component, raw_component):
@@ -666,7 +715,9 @@ def get_tokenizer(
                     tokenizer_name, *args, **common_kwargs
                 )
 
-        return _apply_post_load_fixes(tokenizer, tokenizer_name, revision)
+        tokenizer = _apply_post_load_fixes(tokenizer, tokenizer_name, revision)
+    except _FastokensComponentError:
+        raise
     except Exception as e:
         if tokenizer_backend == "fastokens":
             tokenizer = _load_fastokens_over_repaired_backend(
@@ -677,15 +728,29 @@ def get_tokenizer(
                 tokenizer_revision=tokenizer_revision,
                 **kwargs,
             )
-            if tokenizer is not None:
-                return tokenizer
-            raise RuntimeError(
-                f"fastokens failed to load tokenizer for {tokenizer_name!r}. "
-                f"This model's tokenizer may not be supported by fastokens — "
-                f"see https://github.com/crusoecloud/fastokens. "
-                f"Re-run without --tokenizer-backend=fastokens to use the default backend."
-            ) from e
-        raise
+            if tokenizer is None:
+                raise RuntimeError(
+                    f"fastokens failed to load tokenizer for {tokenizer_name!r}. "
+                    f"This model's tokenizer may not be supported by fastokens — "
+                    f"see https://github.com/crusoecloud/fastokens. "
+                    f"Re-run without --tokenizer-backend=fastokens to use the "
+                    f"default backend."
+                ) from e
+        else:
+            raise
+
+    backend = getattr(tokenizer, "_tokenizer", None)
+    if _is_fastokens_backend(backend) and hasattr(backend, "segment_cache_stats"):
+        stats = backend.segment_cache_stats()
+        if stats is None:
+            logger.info("fastokens segment cache disabled for %s", tokenizer_name)
+        else:
+            logger.info(
+                "fastokens segment cache enabled for %s: budget=%d MiB per tokenizer",
+                tokenizer_name,
+                stats["max_bytes"] // (1 << 20),
+            )
+    return tokenizer
 
 
 # ---------------------------------------------------------------------------

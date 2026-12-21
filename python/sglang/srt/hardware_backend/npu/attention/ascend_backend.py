@@ -1149,7 +1149,11 @@ class AscendAttnBackend(AttentionBackend):
         )
 
     def _update_flash_attn_decode_metadata(
-        self, fb: ForwardBatch, forward_metadata: ForwardMetadata
+        self,
+        fb: ForwardBatch,
+        forward_metadata: ForwardMetadata,
+        *,
+        length_storage: Optional[ForwardMetadata] = None,
     ):
         self._prepare_flash_attn_decode_metadata(
             req_to_token=self.req_to_token,
@@ -1159,6 +1163,7 @@ class AscendAttnBackend(AttentionBackend):
             swa_map=self.full_to_swa_index_mapping if self.is_hybrid_swa else None,
             metadata=forward_metadata,
             page_size=self.page_size,
+            length_storage=length_storage,
         )
         self.forward_metadata = forward_metadata
 
@@ -1197,8 +1202,8 @@ class AscendAttnBackend(AttentionBackend):
                 "WeLM Flash graph metadata currently supports target decode"
             )
         bs = forward_batch.batch_size
+        storage = self.flash_attn_graph_storage
         if in_capture:
-            storage = self.flash_attn_graph_storage
             self.graph_metadata[bs] = ForwardMetadata(
                 block_tables=storage.block_tables[:bs],
                 block_tables_swa=(
@@ -1217,7 +1222,9 @@ class AscendAttnBackend(AttentionBackend):
                 schedule_buffers={},
             )
         forward_metadata = self.graph_metadata[bs]
-        self._update_flash_attn_decode_metadata(forward_batch, forward_metadata)
+        self._update_flash_attn_decode_metadata(
+            forward_batch, forward_metadata, length_storage=storage
+        )
         self._prepare_flash_attn_graph_schedules(forward_metadata)
 
     def _init_flash_attn_forward_metadata(self, fb: ForwardBatch):

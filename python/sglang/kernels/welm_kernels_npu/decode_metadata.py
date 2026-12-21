@@ -78,6 +78,7 @@ def _welm_decode_metadata_kernel(
     scatter_slots,
     scatter_swa_slots,
     BATCH: tl.constexpr,
+    MAX_BATCH: tl.constexpr,
     PAGES: tl.constexpr,
     CONTEXT: tl.constexpr,
     REQ_ROWS: tl.constexpr,
@@ -88,7 +89,7 @@ def _welm_decode_metadata_kernel(
 ):
     page_tiles: tl.constexpr = triton.cdiv(PAGES, BLOCK)
     page_tasks: tl.constexpr = BATCH * page_tiles
-    num_tasks: tl.constexpr = page_tasks + triton.cdiv(BATCH, BLOCK)
+    num_tasks: tl.constexpr = page_tasks + triton.cdiv(MAX_BATCH, BLOCK)
     start = tl.program_id(0) * num_tasks // tl.num_programs(0)
     end = (tl.program_id(0) + 1) * num_tasks // tl.num_programs(0)
     lanes = tl.arange(0, BLOCK)
@@ -135,8 +136,10 @@ def _welm_decode_metadata_kernel(
                 )
                 tl.store(swa_slots + token, slot_mapped, mask=valid_token)
                 tl.store(scatter_swa_slots + token, slot_mapped, mask=valid_token)
-            tl.store(used_q + token, (slot_length > 0).to(tl.int32), mask=valid_token)
-            tl.store(used_kv + token, tl.maximum(slot_length, 0), mask=valid_token)
+            # Clear stale lengths from larger graphs using the masked load's zero.
+            valid_length = token < MAX_BATCH
+            tl.store(used_q + token, (slot_length > 0).to(tl.int32), mask=valid_length)
+            tl.store(used_kv + token, tl.maximum(slot_length, 0), mask=valid_length)
 
 
 def prepare_welm_decode_metadata(
@@ -148,14 +151,18 @@ def prepare_welm_decode_metadata(
     swa_map,
     metadata,
     page_size,
+    length_storage=None,
 ):
     from sglang.kernels.welm_kernels_npu.launch_utils import _welmv4_1d_grid
 
     batch, pages = metadata.block_tables.shape
-    if batch == 0:
+    if length_storage is None:
+        length_storage = metadata
+    max_batch = length_storage.seqused_q.shape[0]
+    if max_batch == 0:
         return
     block = 128
-    num_tasks = batch * triton.cdiv(pages, block) + triton.cdiv(batch, block)
+    num_tasks = batch * triton.cdiv(pages, block) + triton.cdiv(max_batch, block)
     # All destinations belong to the existing graph metadata registry. Kernel
     # specialization uses shapes only; no sequence length is read on the host.
     _welm_decode_metadata_kernel[_welmv4_1d_grid(num_tasks, seq_lens.device)](
@@ -168,11 +175,12 @@ def prepare_welm_decode_metadata(
         metadata.block_tables_swa,
         metadata.full_out_cache_loc_int64,
         metadata.swa_out_cache_loc,
-        metadata.seqused_q,
-        metadata.seq_lens,
+        length_storage.seqused_q,
+        length_storage.seq_lens,
         metadata.scatter_full,
         metadata.scatter_swa,
         BATCH=batch,
+        MAX_BATCH=max_batch,
         PAGES=pages,
         CONTEXT=req_to_token.shape[1],
         REQ_ROWS=req_to_token.shape[0],

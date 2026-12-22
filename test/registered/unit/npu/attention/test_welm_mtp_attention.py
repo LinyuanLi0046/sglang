@@ -130,12 +130,67 @@ class TestWelmMTPAttention(CustomTestCase):
         self.assertEqual(md.block_tables_swa[1, :3].tolist(), [20, 21, 22])
         self.assertEqual(md.scatter_swa.tolist(), [-1, -1, -1])
 
+    def test_mtp_graph_bucket_switch_clears_shared_lengths_and_keeps_verify_slots(self):
+        # Cross the kernel's 128-lane tile in both directions: the small graph
+        # must clear all 129 lengths, the large verify graph must write 387 slots.
+        capacity = 129
+        for mode, width, expected in (
+            (ForwardMode.TARGET_VERIFY, 3, [10, 13]),
+            (ForwardMode.DRAFT_EXTEND_V2, 1, [5, 9]),
+            (ForwardMode.DECODE, 1, [7, 10]),
+        ):
+            with self.subTest(mode=mode):
+                verify = mode.is_target_verify()
+                backend = self._backend(draft=not verify)
+                backend.init_cuda_graph_state(capacity, capacity * 3)
+                storage = backend.flash_attn_graph_storage
+                small = self._batch(mode, [7, 10, 0])
+                large = self._batch(mode, [7] * capacity)
+                large.batch_size = capacity
+                large.req_pool_indices = small.req_pool_indices[:1].repeat(capacity)
+                large.out_cache_loc = small.out_cache_loc[:3].repeat(capacity)
+                if mode.is_draft_extend_v2():
+                    small.spec_info.num_accept_tokens = torch.tensor(
+                        [1, 2, 3], device=self.device
+                    )
+                    large.spec_info.num_accept_tokens = torch.full(
+                        (capacity,), 2, device=self.device
+                    )
+
+                backend.init_forward_metadata_out_graph(small, in_capture=True)
+                backend.init_forward_metadata_out_graph(large, in_capture=True)
+                backend.init_forward_metadata_out_graph(small)
+                self.assertEqual(
+                    storage.seqused_q.tolist(), [width, width] + [0] * (capacity - 2)
+                )
+                self.assertEqual(
+                    storage.seq_lens.tolist(), expected + [0] * (capacity - 2)
+                )
+
+                if verify:
+                    storage.scatter_full.fill_(-1)
+                    storage.scatter_swa.fill_(-1)
+                backend.init_forward_metadata_out_graph(large)
+                self.assertEqual(storage.seqused_q.tolist(), [width] * capacity)
+                if verify:
+                    self.assertEqual(
+                        storage.scatter_full.tolist(), [36, 37, 38] * capacity
+                    )
+                    self.assertEqual(
+                        storage.scatter_swa.tolist(), [52, 53, 54] * capacity
+                    )
+
     def test_target_writes_draft_swa_slots_for_prefill_and_verify(self):
         backend = self._backend(draft=False)
         backend.runner_ids = SimpleNamespace(window_storage="window_511")
+        view = NPUMHATokenToKVPool.__new__(NPUMHATokenToKVPool)
+        key = torch.empty(128, 1, 8, dtype=torch.bfloat16, device=self.device)
+        value = torch.empty_like(key)
+        view.get_kv_buffer = Mock(return_value=(key, value))
+        view.set_kv_buffer = Mock()
         draft = KVLayer(
             route=PartRoute(sub_pool="window_511", part="kv", index=0),
-            view=Mock(spec=NPUMHATokenToKVPool),
+            view=view,
             view_layer_id=0,
             owner=False,
         )
@@ -152,6 +207,14 @@ class TestWelmMTPAttention(CustomTestCase):
         verify = self._batch(ForwardMode.TARGET_VERIFY, [4, 7, 0])
         for batch in (prompt, verify):
             backend.init_forward_metadata(batch)
+            # Source and draft both have local layer id 0. A fused write must
+            # use the draft pool with the target's translated SWA locations.
+            k, v, slots = backend.get_fused_kv_write_buffers(
+                layer, batch, kv_layer=draft
+            )
+            self.assertEqual(k.data_ptr(), key.data_ptr())
+            self.assertEqual(v.data_ptr(), value.data_ptr())
+            self.assertIs(slots, backend.forward_metadata.swa_out_cache_loc)
             kv = torch.zeros(
                 backend.forward_metadata.real_tokens, 8, device=self.device
             )

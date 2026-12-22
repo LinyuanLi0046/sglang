@@ -297,6 +297,11 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         )
         if not self.target_embed_and_head_shared:
             self._share_target_embed_and_head()
+        target = self.target_worker.model_runner.model
+        if hasattr(target, "bind_mtp_cache"):
+            target.bind_mtp_cache(
+                self.draft_runner.model, self.draft_runner.token_to_kv_pool
+            )
         self._init_draft_probs_vocab_scatter()
         # The draft samples over its own logits: a hot-token map narrows them below the
         # target vocabulary, to widths the fused kernel may not take.
@@ -1436,15 +1441,21 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             next_token_ids = batch_result.next_token_ids.to(torch.int64)
 
         # Batch 2: Draft extend
+        select_before_extend = getattr(
+            self.draft_runner.model, "select_before_draft_extend", False
+        )
         draft_extend_input = EagleDraftExtendInput(
             hidden_states=batch_result.logits_output.hidden_states,
             # accept_lens includes the bonus token; correct drafts exclude it.
             num_correct_drafts=num_correct_drafts,
             num_accept_tokens=batch_result.accept_lens,
+            select_index=select_index if select_before_extend else None,
             # Draft-extend fills the whole tree width (num_draft_tokens) per req,
             # not num_steps + 1, so DP MLP-sync padding stays consistent for topk > 1.
             num_tokens_per_req=self.speculative_num_draft_tokens,
-            num_tokens_for_logprob_per_req=self.speculative_num_draft_tokens,
+            num_tokens_for_logprob_per_req=(
+                1 if select_before_extend else self.speculative_num_draft_tokens
+            ),
         )
         # Prepare for draft extend in a separate stream
         if self.plan_stream:
@@ -1524,12 +1535,16 @@ class EagleDraftWorker(EagleDraftWorkerBase):
 
         # Reorganize the spec info for the next batch
         if not can_run_decode_cuda_graph:
+            # A draft selecting before attention only needs DP padding removed.
+            index = (
+                slice(0, select_index.numel()) if select_before_extend else select_index
+            )
             draft_logits_output.next_token_logits = (
-                draft_logits_output.next_token_logits[select_index]
+                draft_logits_output.next_token_logits[index]
             )
             if draft_logits_output.hidden_states is not None:
                 draft_logits_output.hidden_states = draft_logits_output.hidden_states[
-                    select_index
+                    index
                 ]
 
         # The always-present strategy returns captured top-1 or invokes this

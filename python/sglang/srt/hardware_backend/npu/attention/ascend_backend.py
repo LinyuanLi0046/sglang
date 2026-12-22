@@ -690,10 +690,11 @@ class AscendAttnBackend(AttentionBackend):
             and layer.sliding_window_size > -1
         )
 
-    def get_fused_kv_write_buffers(self, layer, forward_batch):
+    def get_fused_kv_write_buffers(self, layer, forward_batch, *, kv_layer=None):
         if not self.use_flash_attn:
             return None
-        kv_layer = self.kv_layers.read(layer.layer_id)
+        if kv_layer is None:
+            kv_layer = self.kv_layers.read(layer.layer_id)
         # A fused writer bypasses set_kv_buffer; only expose the known raw layout.
         if type(kv_layer.view) is not NPUMHATokenToKVPool:
             return None

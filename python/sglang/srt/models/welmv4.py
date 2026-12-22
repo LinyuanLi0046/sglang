@@ -21,6 +21,9 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple, Union
 
 import torch
 import torch.nn.functional as F
+from torch import nn
+from transformers import PretrainedConfig
+
 from sglang.srt.configs.model_config import get_welmv4_layerwise_sliding_windows
 from sglang.srt.environ import envs
 from sglang.srt.layers.layer_boundary.adapters.attention import attn_tp_gather
@@ -64,10 +67,9 @@ from sglang.srt.runtime_context import (
     get_parallel,
     get_schedule,
     get_serving,
+    get_spec,
 )
 from sglang.srt.utils import is_npu
-from torch import nn
-from transformers import PretrainedConfig
 
 if is_npu():
     from sglang.kernels.welm_kernels_npu.norm import (
@@ -87,6 +89,7 @@ if is_npu():
         prepare_prefill_qkv_overlap,
         prepare_prefill_tail,
         select_sharded_residual,
+        write_mirror_kv,
     )
     from sglang.srt.hardware_backend.npu.modules.welm_prefill_overlap import (
         WelmPrefillOverlap,
@@ -442,6 +445,7 @@ class WelmAttention(nn.Module):
         )
 
         self.layer_id = layer_id
+        self.mirror_kv_target = None
         self.sliding_window_size = int(sliding_window_size)
         if len(enable_attn_sink_layerwise) > layer_id:
             self.enable_attention_sink = enable_attn_sink_layerwise[layer_id]
@@ -524,6 +528,19 @@ class WelmAttention(nn.Module):
 
         self.fused_qkv = os.getenv("SGLANG_NPU_WELMV4_FUSED_QKV", "0") == "1"
 
+    def bind_mirror_target(self, consumer, kv_layer=None):
+        # NextN has its own layer 0. Its route must never be resolved by
+        # looking up that local id in the target model's cache.
+        self.mirror_kv_target = (
+            (consumer.attn, consumer.k_norm, kv_layer)
+            if consumer.rotary_emb is self.rotary_emb
+            and self.k_norm is not None
+            and consumer.k_norm is not None
+            and consumer.k_norm.eps == self.k_norm.eps
+            and consumer.k_norm.weight.dtype == torch.bfloat16
+            else None
+        )
+
     def get_qkv_prefetch_weights(self):
         # Packed BF16 source/consumer projections replace the original QKV
         # weight. MXFP8 instead uses the loader's final weight and block scale.
@@ -580,7 +597,8 @@ class WelmAttention(nn.Module):
             batch,
             save_kv_cache=not kv_cache_written,
             sinks=self.attn_sink,
-            mirror_prefill=tail is not None or mirror_kv is None,
+            mirror_prefill=tail is not None
+            or (mirror_kv is None and not self.is_nextn),
         )
         if prefetch:
             weight = self.o_proj.weight
@@ -626,11 +644,13 @@ class WelmMoE(nn.Module):
         )
         self.register_buffer("router_weight_t", None, persistent=False)
 
+        logical_id = getattr(config, "num_target_hidden_layers", 0) + layer_id
+
         def clamp_for(name):
             limits = getattr(config, name, ())
             return (
-                limits[layer_id]
-                if layer_id < len(limits) and limits[layer_id] > 0
+                limits[logical_id]
+                if logical_id < len(limits) and limits[logical_id] > 0
                 else None
             )
 
@@ -837,9 +857,11 @@ class WelmDecoderLayer(nn.Module):
     def __init__(self, config, layer_id, quant_config, prefix, windows, pairs):
         super().__init__()
         self.layer_id = layer_id
+        offset = getattr(config, "num_target_hidden_layers", 0)
+        logical_id = offset + layer_id
         self.ppln = bool(
             getattr(config, "ppln", False)
-            and layer_id not in getattr(config, "prenorm_layer_idx", ())
+            and logical_id not in getattr(config, "prenorm_layer_idx", ())
         )
         hidden = config.hidden_size
         head_dim = getattr(config, "head_dim", hidden // config.num_attention_heads)
@@ -868,9 +890,9 @@ class WelmDecoderLayer(nn.Module):
             sliding_window_size=windows[layer_id],
             enable_attn_sink_layerwise=getattr(
                 config, "enable_attn_sink_layerwise", ()
-            ),
+            )[offset:],
             o_norm=getattr(config, "o_norm", False)
-            and layer_id not in getattr(config, "prenorm_layer_idx", ()),
+            and logical_id not in getattr(config, "prenorm_layer_idx", ()),
             rms_norm_eps=config.rms_norm_eps,
             quant_config=quant_config,
             prefix=add_prefix("self_attn", prefix),
@@ -879,6 +901,7 @@ class WelmDecoderLayer(nn.Module):
             (s for s, target in pairs.items() if target == layer_id), None
         )
         self.self_attn.mirror_consumer = pairs.get(layer_id)
+        self.self_attn.is_nextn = bool(offset)
         from sglang.srt.hardware_backend.npu.quantization.linear_method_npu import (
             NPUMXFP8LinearMethod,
         )
@@ -970,9 +993,9 @@ def _pad_rows(tensor, rows):
 
 class WelmModel(nn.Module):
     is_nextn_model = False
+    mtp_source = None
 
-    def __init__(self, config, quant_config, prefix):
-        super().__init__()
+    def _init_parallel(self, config):
         self.config = config
         self.enable_weight_prefetch = envs.SGLANG_NPU_WELMV4_WEIGHT_PREFETCH.get()
         self.parallel = parallel = get_parallel()
@@ -1035,6 +1058,10 @@ class WelmModel(nn.Module):
                 )
             parallel.tp_group.enable_hccl_outplace_all_reduce()
 
+    def __init__(self, config, quant_config, prefix):
+        super().__init__()
+        self._init_parallel(config)
+        parallel = self.parallel
         offload = get_exec().offload
         host = offload.ple_offload_embedding
 
@@ -1164,11 +1191,16 @@ class WelmModel(nn.Module):
                 "WeLM Mirror sources and consumers must be unique, disjoint layer IDs"
             )
         self.pairs = {}
+        mtp = get_spec().speculative_algorithm in ("EAGLE", "NEXTN")
         for s, t in zip(source, consumers, strict=True):
             if not 0 <= s < t < logical:
                 raise ValueError(f"Invalid WeLM Mirror pair {s} -> {t}")
             if t < config.num_hidden_layers:
                 self.pairs[s] = t
+            elif mtp and t == config.num_hidden_layers:
+                self.mtp_source = s
+        if mtp and self.mtp_source is None:
+            raise ValueError("WeLM NextN requires a Mirror source for the MTP layer")
         self.first_mirror = min(self.pairs.values(), default=config.num_hidden_layers)
         self.has_mirror_tail = bool(self.pairs) and set(self.pairs.values()) == set(
             range(self.first_mirror, config.num_hidden_layers)
@@ -1211,6 +1243,23 @@ class WelmModel(nn.Module):
             and self.mirror_mode == "allreduce"
             and self.first_mirror < len(self.layers)
         )
+        if mtp:
+            # Stage only the extra projection. Pair K,V with the source before
+            # ModelSlim changes the layout of its weights and block scales.
+            source_attn = self.layers[self.mtp_source].self_attn
+            source_attn.mirror_consumer = config.num_hidden_layers
+            self.mtp_proj = QKVParallelLinear(
+                config.hidden_size,
+                source_attn.head_dim,
+                config.num_attention_heads,
+                config.num_key_value_heads,
+                bias=source_attn.qkv_proj.bias is not None,
+                quant_config=quant_config,
+                parallel_group="attn_tp",
+                prefix=add_prefix(
+                    f"layers.{config.num_hidden_layers}.self_attn.qkv_proj", prefix
+                ),
+            )
         self.norm = WelmV4FusedRMSNorm(config.hidden_size, config.rms_norm_eps)
         self.welm_megamoe = None
         if (
@@ -1241,7 +1290,8 @@ class WelmModel(nn.Module):
             and runner.dtype == torch.bfloat16
             and runner.kv_cache_dtype == torch.bfloat16
             and p.pp_size == p.attn_cp_size == p.attn_dcp_size == 1
-            and runner.spec_algorithm.is_none()
+            and (runner.spec_algorithm.is_none() or self.mtp_source is not None)
+            and not self.is_nextn_model
             and (moe_backend.is_none() or moe_backend.is_ascend_ops())
             and runner.lora_manager is None
             and not runner.server_args.enable_two_batch_overlap
@@ -1469,13 +1519,24 @@ class WelmModel(nn.Module):
         )
         row_metadata = forward_batch.welm_row_metadata
         if row_metadata is None:
-            raise RuntimeError(
-                "WeLM row metadata must be prepared before model forward"
+            if self.mtp_source is None and not self.is_nextn_model:
+                raise RuntimeError(
+                    "WeLM row metadata must be prepared before model forward"
+                )
+            # Speculative graph capture can call the model directly, without
+            # going through ModelRunner._prepare_eager_forward_batch.
+            from sglang.srt.model_executor.forward_batch_info import (
+                build_welm_layer_row_metadata,
+            )
+
+            row_metadata = build_welm_layer_row_metadata(
+                [ids.numel()] * parallel.attn_dp_size
             )
         megamoe_rows = 0
         if self.welm_megamoe is not None and group_extend and not mirror_phase:
             megamoe_rows = self.welm_megamoe.prefill_rows(forward_batch, prefill_graph)
 
+        tail = tail_q = None
         if mirror_phase:
             # Mixed DP/TP resumes before the last Prompt MoE. Other modes
             # resume after prepare_attention of the first single-query layer.
@@ -1484,6 +1545,12 @@ class WelmModel(nn.Module):
             )
             mirror_kv = None
             layers = self.layers[self.first_tail_layer :]
+        elif self.is_nextn_model:
+            hidden, positions, row_metadata, tail = self.prepare_draft_inputs(
+                ids, positions, forward_batch, input_embeds, row_metadata
+            )
+            residual = mirror_kv = None
+            layers = self.layers
         else:
             oe_ids = (
                 prefill_graph.oe_view(ids.numel())
@@ -1492,7 +1559,6 @@ class WelmModel(nn.Module):
             )
             hidden = self.embed(ids, forward_batch, input_embeds, oe_ids)
             residual = None
-            tail_q = None
             mirror_kv = {}
             layers = self.layers
         tp = parallel.attn_tp_size
@@ -1507,14 +1573,17 @@ class WelmModel(nn.Module):
         # With attention TP, enter the global layout just after the last
         # ordinary OProj, or at layer zero for Decode. Pure DP stays local
         # across layers and only gathers the normalized input to each MoE.
+        # NextN already has its query rows and enters AllReduce at layer zero
+        # even when the target is processing a prompt.
+        target_extend = group_extend and not self.is_nextn_model
         first_ar = None
-        if group_extend and self.dp_mirror_transition:
+        if target_extend and self.dp_mirror_transition:
             first_ar = self.first_mirror - 1
             if mirror_phase:
                 hidden, residual = self._forward_dp_allreduce_moe(
                     self.layers[first_ar], hidden, residual, phase_layout, enter_ar=True
                 )
-        elif dp_ar and tp > 1 and not group_extend:
+        elif dp_ar and tp > 1 and not target_extend:
             first_ar = 0
         ar_buffer = ar_local = None
 
@@ -1536,7 +1605,6 @@ class WelmModel(nn.Module):
             elif local_mode in (ForwardMode.EXTEND, ForwardMode.MIXED):
                 overlap_buffers = {}
         previous_sharded = False
-        tail = None
         tail_positions = None
         for layer in layers:
             # The resumed ordinary layer uses Mirror rows and transport, but
@@ -1547,7 +1615,9 @@ class WelmModel(nn.Module):
             resume = mirror_phase and normal_tail
             prepared_q = tail_q if resume else None
             prefetch = (
-                self.enable_weight_prefetch and rows > 0 and (not group_extend or mirror)
+                self.enable_weight_prefetch
+                and rows > 0
+                and (not group_extend or mirror)
                 and (prefill_graph is None or mirror_phase)
             )
             prefetch_qkv = prefetch and prepared_q is None
@@ -1562,7 +1632,7 @@ class WelmModel(nn.Module):
                 )
                 if enter_ar and plan is not None:
                     plan = plan._replace(rs_slices=(), hcom=None)
-            if normal_tail and row_metadata.can_trim:
+            if normal_tail and row_metadata.can_trim and not self.is_nextn_model:
                 tail_inputs = prepare_prefill_tail(
                     layer.self_attn,
                     hidden,
@@ -1633,8 +1703,13 @@ class WelmModel(nn.Module):
                 if rows
                 else hidden
             )
+            if rows and layer.layer_id == self.mtp_source:
+                raw_kv = mirror_kv.pop(layer.layer_id)
+                if raw_kv is not None:
+                    draft_attn, draft_kv = self.mtp_cache
+                    write_mirror_kv(draft_attn, positions, raw_kv, draft_kv)
             residual_slice = None
-            if enter_ar and group_extend:
+            if enter_ar and target_extend:
                 if prefill_graph is not None:
                     prefill_graph.finish_prompt(
                         partial, residual, positions, mirror_kv, None, previous_sharded
@@ -1733,15 +1808,21 @@ class WelmModel(nn.Module):
         if first_ar is not None:
             hidden = hidden[phase_layout.dp_slice]
             residual = residual[phase_layout.dp_slice]
+        capture_mtp = self.mtp_source is not None or self.is_nextn_model
+        before_norm = hidden
         if hidden.shape[0]:
             if residual is None:
                 hidden = self.norm(hidden)[0]
             elif (
-                forward_batch.forward_mode.is_decode()
+                (
+                    forward_batch.forward_mode.is_decode()
+                    or forward_batch.forward_mode.is_target_verify()
+                    or self.is_nextn_model
+                )
                 and hidden.shape[1] == 2048
                 and residual.dtype == torch.float32
             ):
-                hidden, _ = welmv4_fused_rms_norm_residual_out_npu(
+                hidden, before_norm = welmv4_fused_rms_norm_residual_out_npu(
                     hidden.contiguous(),
                     residual.contiguous(),
                     self.norm.weight,
@@ -1751,11 +1832,16 @@ class WelmModel(nn.Module):
                     residual_output_dtype=self.norm.weight.dtype,
                 )
             else:
-                hidden = self.norm(
-                    (hidden.float() + residual.float()).to(self.norm.weight.dtype)
-                )[0]
+                before_norm = (hidden.float() + residual.float()).to(
+                    self.norm.weight.dtype
+                )
+                hidden = self.norm(before_norm)[0]
         if previous_sharded and rows:
             hidden = attn_tp_gather(hidden, owned=True)[:rows]
+            if capture_mtp:
+                before_norm = attn_tp_gather(before_norm, owned=True)[:rows]
+        if capture_mtp:
+            hidden = (hidden, before_norm)
         return hidden if mirror_phase else (hidden, tail is not None)
 
 
@@ -1779,11 +1865,26 @@ class WeLMV4MoeForCausalLM(nn.Module):
         )
         self.logits_processor = WelmLogitsProcessor(config)
 
+    def get_embed_and_head(self):
+        # The draft also shares the offloaded OE tables and projection.
+        return self.model, self.lm_head
+
+    def bind_mtp_cache(self, draft, pool):
+        # Only retain the draft attention and the physical KV route, never a
+        # forward tensor. The same binding works in eager and graph replay.
+        if self.model.mtp_source is not None:
+            source = self.model.layers[self.model.mtp_source].self_attn
+            self.model.mtp_cache = (
+                draft.model.layers[0].self_attn,
+                pool.layer_router.layer(0),
+            )
+            source.bind_mirror_target(*self.model.mtp_cache)
+
     def precompile_kernels_after_loading(self):
         if self.model.welm_megamoe is not None:
             self.model.welm_megamoe.prepare()
 
-        if get_serving().skip_server_warmup:
+        if self.model.is_nextn_model or get_serving().skip_server_warmup:
             return
 
         from sglang.kernels.ops.sampling import argmax
@@ -1829,7 +1930,23 @@ class WeLMV4MoeForCausalLM(nn.Module):
             if selected_tail
             else forward_batch
         )
-        return self.logits_processor(input_ids, hidden, self.lm_head, metadata)
+        if (
+            self.model.is_nextn_model
+            and forward_batch.forward_mode.is_draft_extend_v2()
+        ):
+            # Already selected the accepted rows before the decoder.
+            metadata = LogitsMetadata.from_forward_batch(forward_batch)
+            metadata.draft_extend_select_index = None
+        before_norm = None
+        if isinstance(hidden, tuple):
+            hidden, before_norm = hidden
+        return self.logits_processor(
+            input_ids,
+            hidden,
+            self.lm_head,
+            metadata,
+            hidden_states_before_norm=before_norm,
+        )
 
     @torch.no_grad()
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
@@ -1847,6 +1964,16 @@ class WeLMV4MoeForCausalLM(nn.Module):
             num_experts=self.config.num_experts,
         )
         params = dict(self.named_parameters())
+        mtp_prefix = f"model.layers.{self.config.num_hidden_layers}.self_attn."
+        missing_mtp = {}
+        if self.model.mtp_source is not None:
+            # Alias the staged parameters to the checkpoint layer so the TP
+            # shard loader handles replicated KV heads and MXFP8 scales too.
+            for key, param in self.model.mtp_proj.named_parameters():
+                packed_name = mtp_prefix + "qkv_proj." + key
+                params[packed_name] = param
+                if key in ("weight", "weight_scale", "bias"):
+                    missing_mtp[packed_name] = set("qkv")
         for name, weight in weights:
             # The checkpoint stores the fused OE projection under its original name.
             if name == "model.oe_up_proj.weight":
@@ -1854,6 +1981,9 @@ class WeLMV4MoeForCausalLM(nn.Module):
             if (
                 name.startswith("model.layers.")
                 and int(name.split(".")[2]) >= self.config.num_hidden_layers
+                and not (
+                    self.model.mtp_source is not None and name.startswith(mtp_prefix)
+                )
             ):
                 continue
             if "rotary_emb.inv_freq" in name:
@@ -1879,6 +2009,8 @@ class WeLMV4MoeForCausalLM(nn.Module):
                     if target in params:
                         param = params[target]
                         param.weight_loader(param, weight, shard)
+                        if target in missing_mtp:
+                            missing_mtp[target].discard(shard)
                     break
             else:
                 if name in params:
@@ -1892,6 +2024,12 @@ class WeLMV4MoeForCausalLM(nn.Module):
                     getattr(param, "weight_loader", default_weight_loader)(
                         param, weight
                     )
+                    missing_mtp.pop(name, None)
+        for key, missing in missing_mtp.items():
+            if missing:
+                raise ValueError(
+                    f"Incomplete WeLM MTP checkpoint, missing {sorted(missing)} for {key}"
+                )
         self.post_load_weights()
 
     @torch.no_grad()
@@ -1907,71 +2045,78 @@ class WeLMV4MoeForCausalLM(nn.Module):
             else:
                 layer.mlp.router_weight_t.copy_(gate)
         for s, t in self.model.pairs.items():
-            source, consumer = (
-                self.model.layers[s].self_attn,
-                self.model.layers[t].self_attn,
-            )
-            # Share the consumer modules without registering them under the source.
-            source.mirror_kv_target = (
-                (consumer.attn, consumer.k_norm)
-                if consumer.rotary_emb is source.rotary_emb
-                and source.k_norm is not None
-                and consumer.k_norm is not None
-                and consumer.k_norm.eps == source.k_norm.eps
-                and consumer.k_norm.weight.dtype == torch.bfloat16
-                else None
-            )
-            left, right = source.qkv_proj, consumer.qkv_proj
+            source = self.model.layers[s].self_attn
+            consumer = self.model.layers[t].self_attn
+            source.bind_mirror_target(consumer)
             if source.is_mx != consumer.is_mx:
                 raise ValueError(
                     f"WeLM Mirror projections {s} and {t} must have the same quantization"
                 )
-            q = consumer.q_size
-            if source.is_mx and (
-                not hasattr(left, "weight_scale") or not hasattr(right, "weight_scale")
-            ):
-                raise RuntimeError(
-                    "WeLM Mirror MXFP8 pairing requires raw checkpoint weight_scale before ModelSlim postprocessing"
+            self._pack_mirror(source, consumer.qkv_proj, consumer)
+        if hasattr(self.model, "mtp_proj"):
+            source = self.model.layers[self.model.mtp_source].self_attn
+            self._pack_mirror(source, self.model.mtp_proj)
+            del self.model.mtp_proj
+        if self.model.is_nextn_model:
+            self._pack_mirror(
+                None,
+                self.model.layers[0].self_attn.qkv_proj,
+                self.model.layers[0].self_attn,
+            )
+
+    def _pack_mirror(self, source, right, consumer=None):
+        # For NextN the two sides are loaded by different model runners.
+        # Always split in checkpoint layout, before the MXFP8 relayout.
+        attn = source if source is not None else consumer
+        q = attn.q_size
+        if attn.is_mx and (
+            not hasattr(right, "weight_scale")
+            or (source is not None and not hasattr(source.qkv_proj, "weight_scale"))
+        ):
+            raise RuntimeError(
+                "WeLM Mirror MXFP8 pairing requires raw checkpoint weight_scale before ModelSlim postprocessing"
+            )
+
+        def install(layer, parts, transform):
+            proj = layer.qkv_proj
+            weight = transform(proj.weight, right.weight)
+            bias = transform(proj.bias, right.bias) if right.bias is not None else None
+            if layer.is_mx:
+                scale = transform(proj.weight_scale, right.weight_scale)
+                proj.weight = nn.Parameter(weight, requires_grad=False)
+                proj.weight_scale = nn.Parameter(scale, requires_grad=False)
+                if bias is not None:
+                    proj.bias = nn.Parameter(bias, requires_grad=False)
+                proj.output_partition_sizes = parts
+                proj.output_size_per_partition = sum(parts)
+                proj.output_sizes = [
+                    n * self.model.parallel.attn_tp_size for n in parts
+                ]
+                proj.output_size = sum(proj.output_sizes)
+            elif hasattr(layer, "qkv_proj_weight"):
+                layer.qkv_proj_weight.copy_(weight)
+                if bias is not None:
+                    layer.qkv_proj_bias.copy_(bias)
+            else:
+                layer.register_buffer(
+                    "qkv_proj_weight", weight.detach(), persistent=False
+                )
+                layer.register_buffer(
+                    "qkv_proj_bias",
+                    bias.detach() if bias is not None else None,
+                    persistent=False,
                 )
 
-            def pair(a, b):
-                return torch.cat((a, b[q:]), dim=0), b[:q].clone()
-
-            sw, cw = pair(left.weight, right.weight)
-            sb, cb = (
-                pair(left.bias, right.bias) if right.bias is not None else (None, None)
+        if source is not None:
+            install(
+                source,
+                [q] + [source.kv_size] * 4,
+                lambda a, b: torch.cat((a, b[q:]), dim=0),
             )
             if source.is_mx:
-                attn_tp_size = self.model.parallel.attn_tp_size
-                ss, cs = pair(left.weight_scale, right.weight_scale)
-                for proj, weight, scale, bias, parts in (
-                    (left, sw, ss, sb, [source.q_size] + [source.kv_size] * 4),
-                    (right, cw, cs, cb, [q]),
-                ):
-                    proj.weight = nn.Parameter(weight, requires_grad=False)
-                    proj.weight_scale = nn.Parameter(scale, requires_grad=False)
-                    if bias is not None:
-                        proj.bias = nn.Parameter(bias, requires_grad=False)
-                    proj.output_partition_sizes = parts
-                    proj.output_size_per_partition = sum(parts)
-                    proj.output_sizes = [n * attn_tp_size for n in parts]
-                    proj.output_size = sum(proj.output_sizes)
                 source._kv_mirror_mxfp8_source_projection = True
-            else:
-                for attn, weight, bias in ((source, sw, sb), (consumer, cw, cb)):
-                    if hasattr(attn, "qkv_proj_weight"):
-                        attn.qkv_proj_weight.copy_(weight)
-                        if bias is not None:
-                            attn.qkv_proj_bias.copy_(bias)
-                    else:
-                        attn.register_buffer(
-                            "qkv_proj_weight", weight.detach(), persistent=False
-                        )
-                        attn.register_buffer(
-                            "qkv_proj_bias",
-                            bias.detach() if bias is not None else None,
-                            persistent=False,
-                        )
+        if consumer is not None:
+            install(consumer, [q], lambda _, b: b[:q].clone())
 
 
 EntryClass = WeLMV4MoeForCausalLM

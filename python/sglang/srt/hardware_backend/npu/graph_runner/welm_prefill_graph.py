@@ -4,6 +4,7 @@ from copy import copy
 from dataclasses import replace
 
 import torch
+
 from sglang.kernels.welm_kernels_npu.prefill_metadata import (
     prepare_welm_prefill_metadata,
 )
@@ -141,7 +142,10 @@ class WelmPrefillGraphAdapter:
         n = batch.input_ids.numel()
         if (
             n > self.runner.max_num_tokens
-            or batch.capture_hidden_mode not in (None, CaptureHiddenMode.NULL)
+            or (
+                batch.capture_hidden_mode not in (None, CaptureHiddenMode.NULL)
+                and self.model.mtp_source is None
+            )
             or batch.return_hidden_states_before_norm
         ):
             return False
@@ -422,4 +426,6 @@ class WelmPrefillGraphAdapter:
         backend = self.runner.backend
         backend.replay(prompt, static_batch)
         hidden = backend.replay(mirror, static_batch)
+        if isinstance(hidden, tuple):
+            return tuple(x[:b] for x in hidden), True
         return hidden[:b], True

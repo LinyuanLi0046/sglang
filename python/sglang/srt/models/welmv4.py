@@ -58,7 +58,13 @@ from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_context import get_attn_backend
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_loader.weight_utils import default_weight_loader
-from sglang.srt.runtime_context import get_disagg, get_exec, get_parallel
+from sglang.srt.runtime_context import (
+    get_disagg,
+    get_exec,
+    get_parallel,
+    get_schedule,
+    get_serving,
+)
 from sglang.srt.utils import is_npu
 from torch import nn
 from transformers import PretrainedConfig
@@ -1482,6 +1488,24 @@ class WeLMV4MoeForCausalLM(nn.Module):
     def precompile_kernels_after_loading(self):
         if self.model.welm_megamoe is not None:
             self.model.welm_megamoe.prepare()
+
+        if get_serving().skip_server_warmup:
+            return
+
+        from sglang.kernels.ops.sampling import argmax
+
+        # Sampling sees every unpadded local BS. NPU row_argmax handles at most 384.
+        max_bs = min(get_exec().graph.cuda_graph_config.decode.max_bs or 0, 384)
+        max_requests = get_schedule().max_running_requests
+        if max_requests is not None:
+            max_bs = min(max_bs, max(1, max_requests // get_parallel().attn_dp_size))
+        if not max_bs:
+            return
+        logits = self.model.norm.weight.new_zeros(
+            (max_bs, self.config.vocab_size), dtype=torch.float32
+        )
+        for bs in range(1, max_bs + 1):
+            argmax(logits[:bs])
 
     @property
     def start_layer(self):

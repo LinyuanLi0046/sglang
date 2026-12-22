@@ -656,7 +656,9 @@ class WelmMoE(nn.Module):
         return StandardTopKOutput(weights.float(), ids.int(), logits)
 
     def _forward_shared_expert(self, hidden):
-        shared = self.shared_expert(hidden)
+        return self._apply_shared_gate(hidden, self.shared_expert(hidden))
+
+    def _apply_shared_gate(self, hidden, shared):
         if self.shared_expert_gate is not None:
             shared = torch.sigmoid(self.shared_expert_gate(hidden)) * shared
         return shared
@@ -686,12 +688,18 @@ class WelmMoE(nn.Module):
             and not fused
         )
         shared = logits = None
+        staged_shared = None
         if hidden.shape[0]:
             logits = torch.mm(hidden, self.router_weight_t, out_dtype=torch.float32)
             if overlap_shared and mode != "prefill":
                 # Keep this main-stream copy alive until the shared stream rejoins.
                 shared_input = hidden.clone()
-                shared = process_shared_expert(shared_input, self._forward_shared_expert)
+                if self.ep and mode == "allreduce":
+                    staged_shared = _WelmSharedExpertOverlap(self, shared_input)
+                else:
+                    shared = process_shared_expert(
+                        shared_input, self._forward_shared_expert
+                    )
         topk = self.topk(hidden, logits)
         if fused:
             return self.prefill_megamoe(
@@ -706,7 +714,15 @@ class WelmMoE(nn.Module):
             # Decode steps and the prefill Mirror layers name their transport
             # explicitly; the Ascend dispatcher owns dispatch and combine.
             with get_forward().scoped(ascend_ops_transport=mode):
-                routed = self.experts(hidden, topk)
+                if staged_shared is None:
+                    routed = self.experts(hidden, topk)
+                else:
+                    self.experts.set_overlap_args(None, {"welm_shared": staged_shared})
+                    try:
+                        routed = self.experts(hidden, topk)
+                    finally:
+                        self.experts.clear_overlap_args()
+                    shared = staged_shared.output
         else:
             routed = self.experts(hidden, topk)
         if final_residual is not None:
@@ -754,14 +770,36 @@ class WelmSharedExpert(nn.Module):
 
     def forward(self, hidden):
         gate_up = self.gate_up_proj(hidden)[0]
+        return self.down_proj(self.activate(gate_up))[0]
+
+    def activate(self, gate_up):
         if self.limit is None:
-            act = self.activation(gate_up)
-        else:
-            gate, up = gate_up.chunk(2, -1)
-            act = F.silu(gate).clamp_(max=self.limit) * up.clamp(
-                -self.limit, self.limit
-            )
-        return self.down_proj(act)[0]
+            return self.activation(gate_up)
+        gate, up = gate_up.chunk(2, -1)
+        return F.silu(gate).clamp_(max=self.limit) * up.clamp(-self.limit, self.limit)
+
+
+class _WelmSharedExpertOverlap:
+    """Stage one shared expert across the AllReduce MoE call on the same side stream."""
+
+    def __init__(self, moe: WelmMoE, hidden: torch.Tensor):
+        self.moe = moe
+        self.hidden = hidden
+        self.intermediate, _ = process_shared_expert(
+            hidden, moe.shared_expert.gate_up_proj
+        )
+
+    def run_activation(self):
+        self.intermediate = process_shared_expert(
+            self.intermediate, self.moe.shared_expert.activate
+        )
+
+    def run_down_proj(self):
+        self.output = process_shared_expert(self.intermediate, self._down_proj)
+
+    def _down_proj(self, act):
+        shared = self.moe.shared_expert.down_proj(act)[0]
+        return self.moe._apply_shared_gate(self.hidden, shared)
 
 
 class WelmDecoderLayer(nn.Module):

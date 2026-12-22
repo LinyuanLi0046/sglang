@@ -133,7 +133,7 @@ class AscendRunnerInput(RunnerInput):
     hidden_states: torch.Tensor
     hidden_states_scale: Optional[torch.Tensor]  # None for unquant
     expert_tokens: Optional[torch.Tensor]
-    group_list_type: int  # 0 or 1 (passed to NPU ops)
+    group_list_type: int  # 0: cumulative, 1: counts, 2: [expert ID, count] pairs
     mega_moe: Optional[_MegaMoEState] = None
 
     @property
@@ -165,7 +165,27 @@ class AscendRunnerCore(MoeRunnerCore):
 
         super().__init__(config)
 
-        kernel = config.layer.w2_kernel
+        layer = config.layer
+        kernel = layer.w2_kernel
+        use_welm_type_2 = (
+            envs.WELM_NPU_USE_GMM_GROUP_LIST_TYPE_2.get()
+            and is_npu_arch35()
+            and isinstance(layer.w13_kernel, NPUUnquantMoEMethod)
+            and isinstance(kernel, NPUUnquantMoEMethod)
+            and layer.w13_weight.dtype == layer.w2_weight.dtype == torch.bfloat16
+            and "WeLMV4MoeForCausalLM"
+            in (process_model_config().hf_config.architectures or ())
+        )
+        # Only TP has all experts in global ID order. EP needs local IDs.
+        layer._welm_routing_type_2 = use_welm_type_2 and get_moe_a2a_backend().is_none()
+        self._pack_group_list = None
+        if use_welm_type_2 and get_moe_a2a_backend().is_ascend_ops():
+            from sglang.srt.hardware_backend.npu.moe.group_list import (
+                pack_local_ep_group_list,
+            )
+
+            self._pack_group_list = pack_local_ep_group_list
+
         # A3 W4A8/W8A8 checkpoints retain DSV4's clip-before-SiLU semantics.
         # Leave the A5 MX and existing unclipped activation paths unchanged.
         swiglu_limit = (
@@ -314,6 +334,11 @@ class AscendRunnerCore(MoeRunnerCore):
                 group_list_type=group_list_type,
             )
         else:
+            # Pack once for both GMMs. Keep the original counts for activation.
+            if self._pack_group_list is not None and group_list_type == 1:
+                expert_tokens = self._pack_group_list(expert_tokens)
+                group_list_type = 2
+
             # --- w13 (gate & up) projection ---
             hidden_states = w13_kernel.apply(
                 quant_info,
@@ -338,8 +363,8 @@ class AscendRunnerCore(MoeRunnerCore):
             ):
                 hidden_states, pertoken_scale = self.activation._apply_activation(
                     hidden_states,
-                    group_list=expert_tokens,
-                    group_list_type=group_list_type,
+                    group_list=runner_input.expert_tokens,
+                    group_list_type=runner_input.group_list_type,
                 )
             else:
                 hidden_states, pertoken_scale = self.activation._apply_activation(
@@ -426,6 +451,8 @@ def pre_permute_standard_to_ascend(
     topk_ids = topk_output.topk_ids.to(torch.int32)
 
     quant_mode, tp_all_gather, group_list_type = ascend_dispatch.get_routing(layer)
+    if layer._welm_routing_type_2:
+        group_list_type = 2
 
     routed = npu_moe_init_routing(
         hidden_states,
@@ -433,6 +460,7 @@ def pre_permute_standard_to_ascend(
         runner_config.num_experts,
         quant_mode=quant_mode,
         active_num=topk_ids.numel(),
+        expert_tokens_num_type=group_list_type,
     )
 
     running_state["ascend_routing"] = {

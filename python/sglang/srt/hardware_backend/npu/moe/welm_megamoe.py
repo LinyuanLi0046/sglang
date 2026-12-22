@@ -45,13 +45,6 @@ def _weight_args(mlp, mxfp8):
     return args
 
 
-def _run_megamoe(op, hidden, ids, weights):
-    # Weights and the EP buffer are prebound. Capture the kernel launch
-    # directly in the fixed-shape Prompt graph for this bucket.
-    output, _ = op(hidden, ids, weights)
-    return output
-
-
 class WelmPrefillMegaMoE:
     def __init__(self, model):
         self.tp = model.parallel.attn_tp_size
@@ -91,6 +84,11 @@ class WelmPrefillMegaMoE:
             dispatch_dtype = dtype
             experts.npu_keep_weights_nd = True
             self.mlps.append(mlp)
+        if self.mlps and model.eplb_end:
+            # The NPU updater shares one storage layout across all moved layers,
+            # including ordinary layers that only use the GMM fallback.
+            for i in range(model.eplb_end):
+                model.layers[i].mlp.experts.npu_keep_weights_nd = True
 
     def prepare(self):
         """Bind views after ModelSlim relayout and allocate before KV sizing."""
@@ -127,8 +125,10 @@ class WelmPrefillMegaMoE:
             **dispatch,
         )
         for mlp in self.mlps:
-            op = partial(mega_moe, sym_buffer=buffer, **_weight_args(mlp, mxfp8))
-            mlp.prefill_megamoe = partial(_run_megamoe, op)
+            # Keep both the output and the local expert counts for EPLB.
+            mlp.prefill_megamoe = partial(
+                mega_moe, sym_buffer=buffer, **_weight_args(mlp, mxfp8)
+            )
         logger.info(
             "WeLM prefill MegaMoE with shared expert: %s, threshold=%d, capacity=%d",
             dtype,

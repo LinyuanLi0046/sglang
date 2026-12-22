@@ -23,6 +23,12 @@ import torch
 import torch.nn.functional as F
 from sglang.srt.configs.model_config import get_welmv4_layerwise_sliding_windows
 from sglang.srt.environ import envs
+from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
+from sglang.srt.eplb.expert_location import ModelConfigForExpertLocation
+from sglang.srt.eplb.expert_location_dispatch import (
+    ExpertLocationDispatchInfo,
+    topk_ids_logical_to_physical,
+)
 from sglang.srt.layers.layer_boundary.adapters.attention import attn_tp_gather
 from sglang.srt.layers.layer_boundary.ops import (
     attn_tp_all_reduce,
@@ -623,6 +629,7 @@ class WelmMoE(nn.Module):
         self.shared_expert = None
         self.shared_expert_gate = None
         self.prefill_megamoe = None
+        self.expert_location_dispatch_info = None
         if config.shared_expert_intermediate_size:
             self.shared_expert = WelmSharedExpert(
                 config,
@@ -653,7 +660,32 @@ class WelmMoE(nn.Module):
             routed_scaling_factor=1.0,
             eps=1e-20,
         )
+        if self.expert_location_dispatch_info is not None:
+            ids = topk_ids_logical_to_physical(ids, self.expert_location_dispatch_info)
         return StandardTopKOutput(weights.float(), ids.int(), logits)
+
+    def _record_expert_load(self, ids, padding_mask, received):
+        recorder = get_global_expert_distribution_recorder()
+        with recorder.with_current_layer(self.layer_id):
+            # MegaMoE counts include padding. All EP ranks must use the same
+            # source for a layer, including ranks whose own shard is full.
+            if received is not None and padding_mask is None:
+                parallel = get_parallel()
+                counts = recorder.get_current_pass_local_count_buffer(
+                    num_experts=self.expert_bias.numel(),
+                    ep_rank=parallel.moe_ep_rank,
+                    ep_size=parallel.moe_ep_size,
+                )
+                if (
+                    counts is not None
+                    and received.shape == counts.shape
+                    and received.dtype == counts.dtype
+                ):
+                    counts.copy_(received)
+                    return
+            if padding_mask is not None:
+                ids = ids.masked_fill(padding_mask, -1)
+            recorder.on_select_experts(topk_ids=ids)
 
     def _forward_shared_expert(self, hidden):
         return self._apply_shared_gate(hidden, self.shared_expert(hidden))
@@ -670,6 +702,7 @@ class WelmMoE(nn.Module):
         *,
         disable_shared_overlap=False,
         megamoe_rows=0,
+        eplb_padding_mask=None,
         local_slice=None,
         final_residual=None,
     ):
@@ -701,10 +734,15 @@ class WelmMoE(nn.Module):
                         shared_input, self._forward_shared_expert
                     )
         topk = self.topk(hidden, logits)
+        received = None
         if fused:
-            return self.prefill_megamoe(
+            output, received = self.prefill_megamoe(
                 hidden, topk.topk_ids, topk.topk_weights.bfloat16()
-            )[:local_rows]
+            )
+        if self.expert_location_dispatch_info is not None and mode == "prefill":
+            self._record_expert_load(topk.topk_ids, eplb_padding_mask, received)
+        if fused:
+            return output[:local_rows]
         if overlap_shared and mode == "prefill":
             # Launch after TopK to overlap AllGather, which only reads local rows.
             shared = process_shared_expert(hidden, self._forward_shared_expert)
@@ -1156,6 +1194,16 @@ class WelmModel(nn.Module):
             for i in range(config.num_hidden_layers)
         )
         self.norm = WelmV4FusedRMSNorm(config.hidden_size, config.rms_norm_eps)
+        self.eplb_end = self.first_mirror if get_exec().moe.enable_eplb else 0
+        if self.eplb_end and (
+            quant_config is not None or self.norm.weight.dtype != torch.bfloat16
+        ):
+            raise ValueError("WeLM EPLB requires unquantized BF16 weights")
+        # Keep views into the in-place placement table across graph replays.
+        for i in range(self.eplb_end):
+            self.layers[i].mlp.expert_location_dispatch_info = (
+                ExpertLocationDispatchInfo.init_new(i)
+            )
         self.welm_megamoe = None
         if (
             self.ep
@@ -1305,6 +1353,22 @@ class WelmModel(nn.Module):
         megamoe_rows = 0
         if self.welm_megamoe is not None and group_extend and not mirror_phase:
             megamoe_rows = self.welm_megamoe.prefill_rows(forward_batch, prefill_graph)
+
+        eplb_padding_mask = None
+        if self.eplb_end and group_extend and not mirror_phase:
+            geometry = row_metadata.normal
+            real = forward_batch.global_num_token_non_padded_cpu
+            if prefill_graph is not None:
+                # The last RoPE tile boundary tracks real prompt rows on replay.
+                real = get_attn_backend().forward_metadata.segment_tile_starts[-1:]
+            elif real is None:
+                real = ids.numel()
+            if prefill_graph is not None or real != geometry.padded_rows:
+                shard = geometry.residual_slice
+                indices = torch.arange(
+                    shard.start, shard.stop, device=ids.device, dtype=torch.int32
+                )
+                eplb_padding_mask = (indices >= real)[:, None]
 
         if mirror_phase:
             # The prompt already normalized and gathered the first consumer input.
@@ -1465,6 +1529,7 @@ class WelmModel(nn.Module):
                         mode,
                         disable_shared_overlap=self.prefill_mode != "allgather",
                         megamoe_rows=megamoe_rows,
+                        eplb_padding_mask=eplb_padding_mask,
                     )
             else:
                 hidden = layer.mlp(
@@ -1522,6 +1587,55 @@ class WeLMV4MoeForCausalLM(nn.Module):
             use_attn_tp_group=get_parallel().enable_dp_lm_head,
         )
         self.logits_processor = WelmLogitsProcessor(config)
+
+    @classmethod
+    def get_model_config_for_expert_location(cls, config):
+        moe = get_exec().moe
+        if not moe.enable_eplb:
+            return None
+        disagg = get_disagg()
+        if disagg.disaggregation_mode != "prefill" or disagg.enable_pd_role_switch:
+            raise ValueError("WeLM EPLB requires a fixed PD prefill worker")
+        parallel = get_parallel()
+        if (
+            parallel.nnodes != 1
+            or parallel.pp_size != 1
+            or parallel.attn_cp_size != 1
+            or parallel.attn_dp_size != 1
+            or parallel.tp_size != 4
+            or parallel.moe_ep_size != 4
+            or torch.distributed.get_world_size() != 4
+            or moe.moe_a2a_backend != "ascend_ops"
+            or moe.elastic_ep_backend is not None
+        ):
+            raise ValueError(
+                "WeLM EPLB requires single-node TP=EP=WORLD=4, PP=CP=DP=1 "
+                "and non-elastic ascend_ops"
+            )
+        if (
+            moe.ep_num_redundant_experts
+            or moe.init_expert_location != "trivial"
+            or moe.ep_dispatch_algorithm != "static"
+            or moe.expert_distribution_recorder_mode != "stat"
+            or moe.eplb_rebalance_layers_per_chunk is not None
+        ):
+            raise ValueError(
+                "WeLM EPLB requires zero redundant experts, trivial initial placement, "
+                "static dispatch, stat recording and full-window rebalancing"
+            )
+        return ModelConfigForExpertLocation(
+            num_layers=config.num_hidden_layers,
+            num_logical_experts=config.num_experts,
+        )
+
+    @property
+    def routed_experts_weights_of_layer(self):
+        # Read the final storage after loading. Mirror keeps its original layout.
+        weights = {}
+        for i in range(self.model.eplb_end):
+            experts = self.model.layers[i].mlp.experts
+            weights[i] = [experts.w13_weight.data, experts.w2_weight.data]
+        return weights
 
     def precompile_kernels_after_loading(self):
         if self.model.welm_megamoe is not None:

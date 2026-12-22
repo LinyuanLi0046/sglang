@@ -348,6 +348,18 @@ class TestEagleDraftCudaGraphRunner(CustomTestCase):
         self.assertEqual(forward_batch.batch_size, len(raw_seq_lens))
         self.assertEqual(forward_batch.seq_lens_sum, sum(raw_seq_lens))
 
+    def test_welm_refreshes_bonus_tokens_on_each_padded_replay(self):
+        runner = self._build_runner(_RecordingDraftBackend())
+        runner.model_runner.ngram_embedding_manager = SimpleNamespace(
+            use_welm_token_table_kernels=True
+        )
+        runner.buffers.input_ids = torch.zeros(CAPTURE_BS, dtype=torch.int64)
+        for bonus in ([11, 13], [17, 19]):
+            batch = self._build_forward_batch([3, 4], 7)
+            batch.spec_info.bonus_tokens = torch.tensor(bonus, dtype=torch.int32)
+            runner.execute(batch)
+            self.assertEqual(runner.buffers.input_ids[:2].tolist(), bonus)
+
     def test_execute_leaves_graph_output_ownership_to_caller(self):
         backend = _RecordingDraftBackend()
         pooled_probs = torch.ones(CAPTURE_BS, NUM_STEPS, 8)

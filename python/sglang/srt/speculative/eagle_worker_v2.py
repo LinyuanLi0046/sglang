@@ -286,6 +286,12 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             token_to_kv_pool_allocator=token_to_kv_pool_allocator,
             sampling_params_pool=sampling_params_pool,
         )
+        if _is_npu:
+            history = self.target_worker.model_runner.ngram_embedding_manager
+            if history.use_welm_token_table_kernels:
+                # The target stages the prompt and each linear verify window.
+                # NextN only reads them, including on captured graph replays.
+                self.draft_runner.ngram_embedding_manager = history
         check_draft_branch_tail_copy(
             self.draft_runner.token_to_kv_pool, self.topk, get_schedule().page_size
         )
@@ -925,6 +931,15 @@ class EagleDraftWorker(EagleDraftWorkerBase):
 
         # Forward multiple steps
         scores = None
+        oe = None
+        if (
+            _is_npu
+            and self.draft_runner.ngram_embedding_manager.use_welm_token_table_kernels
+        ):
+            oe = forward_batch.ngram_embedding_info
+            # The bonus replaces any rejected tail at seq_lens. The first
+            # proposal's second predecessor is the last committed table token.
+            predecessors = (spec_info.bonus_tokens, None)
         with IndexTopKShareState.mtp_iteration(
             forward_batch,
             enabled=self.index_share_for_mtp_iteration,
@@ -944,6 +959,9 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                 if i == self.speculative_num_steps - 1:
                     break
 
+                if oe is not None:
+                    oe.draft_predecessors = predecessors
+                    predecessors = (input_ids, predecessors[0])
                 forward_batch.input_ids = input_ids
                 forward_batch.out_cache_loc = out_cache_loc[i]
                 spec_info.hidden_states = hidden_states

@@ -180,6 +180,24 @@ class NgramEmbeddingManager:
 
     def prepare_for_verify(self, forward_batch: ForwardBatch) -> None:
         """Stage a linear verify chain; the next round overwrites its rejected tail."""
+        if self.use_welm_token_table_kernels:
+            from sglang.kernels.welm_kernels_npu.token_table import (
+                welmv4_token_table_decode_update_npu,
+            )
+
+            # The window begins at the old bonus. After acceptance, its first
+            # accept_len entries are exactly the new committed history. Draft
+            # carries the replacement bonus separately until the next verify.
+            welmv4_token_table_decode_update_npu(
+                self.table,
+                forward_batch.input_ids,
+                forward_batch.req_pool_indices,
+                forward_batch.seq_lens,
+                None,
+                batch_size=forward_batch.batch_size,
+                width=forward_batch.spec_info.draft_token_num,
+            )
+            return
         info = forward_batch.ngram_embedding_info
         _update_token_table(
             tokens=forward_batch.input_ids.to(self.table.dtype),
@@ -312,9 +330,7 @@ class NgramEmbeddingManager:
             if chunked_req is not None:
                 skip_token_table_update = [req is chunked_req for req in batch.reqs]
                 batch.ne_skip_token_table_update = (
-                    async_h2d(
-                        skip_token_table_update, dtype=torch.bool, device=device
-                    )
+                    async_h2d(skip_token_table_update, dtype=torch.bool, device=device)
                     if any(skip_token_table_update)
                     else None
                 )

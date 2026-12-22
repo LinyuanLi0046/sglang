@@ -969,6 +969,8 @@ def _pad_rows(tensor, rows):
 
 
 class WelmModel(nn.Module):
+    is_nextn_model = False
+
     def __init__(self, config, quant_config, prefix):
         super().__init__()
         self.config = config
@@ -1261,12 +1263,14 @@ class WelmModel(nn.Module):
             info.req_lens[:requests],
             info.column_starts[:requests],
             max_req_len=max_req_len,
+            # EAGLE shifts the draft inputs left by one within each request.
+            column_shift=int(self.is_nextn_model),
             output=output,
             vocab_size=self.config.vocab_size,
             oe_vocab_sizes=self.oe_vocab_sizes,
         )
 
-    def embed(self, ids, forward_batch, input_embeds, oe_ids=None):
+    def embed(self, ids, forward_batch, input_embeds, oe_ids=None, *, selected=False):
         hidden = self.embed_tokens(ids) if input_embeds is None else input_embeds
         if (
             not self.oe_vocab_sizes
@@ -1291,30 +1295,62 @@ class WelmModel(nn.Module):
         n = ids.numel()
         if forward_batch._original_num_tokens is not None:
             n = min(n, forward_batch._original_num_tokens)
-        elif forward_batch.forward_mode.is_extend_without_speculative():
+        elif (
+            not selected and forward_batch.forward_mode.is_extend_without_speculative()
+        ):
             n = min(n, sum(forward_batch.extend_seq_lens_cpu))
         if not n:
             return hidden
         requests = min(info.req_lens.numel(), forward_batch.req_pool_indices.numel(), n)
         if forward_batch._original_batch_size is not None:
             requests = min(requests, forward_batch._original_batch_size)
-        # Decode fuses hashing with lookup. Prefill hashes by request segment.
-        if forward_batch.forward_mode.is_decode():
-            n = requests
-        out = hidden.new_empty((n, 2048))
-        if forward_batch.forward_mode.is_decode():
+        mode = forward_batch._original_forward_mode or forward_batch.forward_mode
+        if (
+            selected
+            or mode.is_decode()
+            or mode.is_target_verify()
+            or mode.is_draft_extend_v2()
+        ):
+            # Verify starts at L (the bonus token). Draft extend uses the
+            # predictions at L+1 and sees the post-write length L+width. When
+            # only the accepted tail is needed, its position is L+accept_len.
+            width, shift = 1, 0
+            accept_lens = None
+            columns = forward_batch.seq_lens
+            if mode.is_target_verify():
+                width = forward_batch.spec_info.draft_token_num
+            elif mode.is_draft_extend_v2():
+                if selected:
+                    shift = -forward_batch.spec_info.num_tokens_per_req
+                    accept_lens = forward_batch.spec_info.num_accept_tokens
+                else:
+                    width = forward_batch.spec_info.num_tokens_per_req
+                    shift = 1 - width
+            elif mode.is_decode() and self.is_nextn_model:
+                # First proposal follows the bonus. Later proposals have
+                # both predecessors explicitly supplied by the draft loop.
+                shift = 1
+            elif mode.is_decode():
+                columns = info.column_starts
+            n = requests * width
+            out = hidden.new_empty((n, 2048))
             welm_oe_hash_lookup_npu(
                 ids[:n],
                 info.token_table,
                 forward_batch.req_pool_indices[:requests],
-                info.column_starts[:requests],
+                columns[:requests],
                 self.oe_tables,
                 self.oe_shards,
                 out,
                 vocab_size=self.config.vocab_size,
                 oe_vocab_sizes=self.oe_vocab_sizes,
+                width=width,
+                column_shift=shift,
+                predecessors=info.draft_predecessors,
+                accept_lens=accept_lens,
             )
         else:
+            out = hidden.new_empty((n, 2048))
             hashed = self.prefill_oe_ids(
                 ids[:n],
                 forward_batch,

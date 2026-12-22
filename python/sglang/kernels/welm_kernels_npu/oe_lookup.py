@@ -24,7 +24,9 @@ def _welmv4_u32_remainder(value, divisor: tl.constexpr):
     return value - quotient * divisor
 
 
-@triton.jit(do_not_specialize=["num_tokens", "out_stride", "num_token_tiles", "num_tasks"])
+@triton.jit(
+    do_not_specialize=["num_tokens", "out_stride", "num_token_tiles", "num_tasks"]
+)
 def _welmv4_oe_hash_prefill_4way_kernel(
     input_ids_ptr,
     token_table_ptr,
@@ -45,6 +47,7 @@ def _welmv4_oe_hash_prefill_4way_kernel(
     OE_V3: tl.constexpr,
     HASH_MUL: tl.constexpr,
     BLOCK_T: tl.constexpr,
+    COLUMN_SHIFT: tl.constexpr,
 ):
     """Fuse request mapping, history gather, pack, hash and four mods."""
     pid = tl.program_id(0)
@@ -68,7 +71,7 @@ def _welmv4_oe_hash_prefill_4way_kernel(
         token_mask = (local_offsets.to(tl.float32) < req_len.to(tl.float32)) & (
             flat_indices.to(tl.float32) < num_tokens
         )
-        logical_positions = column_start + local_offsets
+        logical_positions = column_start + COLUMN_SHIFT + local_offsets
         current = tl.load(input_ids_ptr + flat_indices, mask=token_mask, other=0).to(
             tl.uint32
         )
@@ -161,6 +164,7 @@ def welmv4_oe_hash_prefill_4way_npu(
     block_t: int = 512,
     output_dtype: torch.dtype = torch.int32,
     output: torch.Tensor | None = None,
+    column_shift: int = 0,
 ) -> torch.Tensor:
     """Return [4, num_tokens] IDs; dtype selection does not change hash arithmetic."""
     oe_v0, oe_v1, oe_v2, oe_v3 = _validate_welmv4_oe_vocab_sizes(oe_vocab_sizes)
@@ -195,8 +199,30 @@ def welmv4_oe_hash_prefill_4way_npu(
         OE_V3=oe_v3,
         HASH_MUL=_WELMV4_OE_HASH_MULTIPLIER,
         BLOCK_T=block_t,
+        COLUMN_SHIFT=column_shift,
     )
     return output
+
+
+@triton.jit
+def _welm_oe_previous(
+    history,
+    explicit,
+    row,
+    position,
+    history_base,
+    mask,
+    DIST: tl.constexpr,
+):
+    # Draft proposals are not in the request table. Never use a rejected
+    # suffix in place of the current bonus or proposal.
+    if explicit is not None:
+        return tl.load(explicit + row, mask=mask, other=0).to(tl.uint32)
+    return tl.load(
+        history + history_base - DIST,
+        mask=mask & (position >= DIST),
+        other=0,
+    ).to(tl.uint32)
 
 
 @triton.jit
@@ -206,6 +232,9 @@ def _welm_oe_lookup_kernel(
     history,
     requests,
     columns,
+    prev1,
+    prev2,
+    accept_lens,
     weight0,
     weight1,
     weight2,
@@ -219,6 +248,8 @@ def _welm_oe_lookup_kernel(
     OE_VOCABS: tl.constexpr,
     SHARDS: tl.constexpr,
     FUSE_HASH: tl.constexpr,
+    WIDTH: tl.constexpr,
+    COLUMN_SHIFT: tl.constexpr,
     HOST_MAPPED: tl.constexpr,
     BLOCK_R: tl.constexpr,
 ):
@@ -247,13 +278,20 @@ def _welm_oe_lookup_kernel(
         row_mask = logical_row < ROWS
         row = logical_row
         if FUSE_HASH:
-            history_row = tl.load(requests + row, mask=row_mask, other=0)
-            position = tl.load(columns + row, mask=row_mask, other=0).to(tl.int32)
+            request = row // WIDTH
+            offset = row - request * WIDTH
+            history_row = tl.load(requests + request, mask=row_mask, other=0)
+            column = tl.load(columns + request, mask=row_mask, other=0).to(tl.int32)
+            position = column + COLUMN_SHIFT + offset
+            if accept_lens is not None:
+                position += tl.load(accept_lens + request, mask=row_mask, other=0).to(
+                    tl.int32
+                )
             history_base = history_row.to(tl.int64) * CONTEXT + position
             current = tl.load(tokens + row, mask=row_mask, other=0).to(tl.uint32)
-            previous1 = tl.load(
-                history + history_base - 1, mask=row_mask & (position >= 1), other=0
-            ).to(tl.uint32)
+            previous1 = _welm_oe_previous(
+                history, prev1, row, position, history_base, row_mask, 1
+            )
             packed2 = current + previous1 * VOCAB
 
         # A branch owns contiguous 512-element rows. Keep the four branches
@@ -263,11 +301,9 @@ def _welm_oe_lookup_kernel(
             if task_branch == branch:
                 if FUSE_HASH:
                     if branch >= 2:
-                        previous2 = tl.load(
-                            history + history_base - 2,
-                            mask=row_mask & (position >= 2),
-                            other=0,
-                        ).to(tl.uint32)
+                        previous2 = _welm_oe_previous(
+                            history, prev2, row, position, history_base, row_mask, 2
+                        )
                         packed = packed2 + previous2 * VOCAB * VOCAB
                     else:
                         packed = packed2
@@ -324,6 +360,10 @@ def _launch_lookup(
     history=None,
     requests=None,
     columns=None,
+    width=1,
+    column_shift=0,
+    predecessors=(None, None),
+    accept_lens=None,
     vocab_size=0,
     oe_vocab_sizes=(1, 1, 1, 1),
     block_rows=None,
@@ -350,6 +390,8 @@ def _launch_lookup(
         history,
         requests,
         columns,
+        *predecessors,
+        accept_lens,
         *tables,
         output,
         ROWS=rows,
@@ -360,6 +402,8 @@ def _launch_lookup(
         OE_VOCABS=tuple(oe_vocab_sizes),
         SHARDS=tuple(tuple(s) for s in shards),
         FUSE_HASH=tokens is not None,
+        WIDTH=width,
+        COLUMN_SHIFT=column_shift,
         HOST_MAPPED=host_mapped,
         BLOCK_R=block_rows,
     )
@@ -383,11 +427,15 @@ def welm_oe_hash_lookup_npu(
     vocab_size,
     oe_vocab_sizes,
     block_rows=None,
+    width=1,
+    column_shift=0,
+    predecessors=(None, None),
+    accept_lens=None,
 ):
-    """Hash the current decode token and its committed history with uint32 wraparound."""
+    """Fuse decode or fixed-width MTP chain hashing with the four OE lookups."""
     vocab_sizes = _validate_welmv4_oe_vocab_sizes(oe_vocab_sizes)
-    if tokens.numel() != requests.numel():
-        raise ValueError("fused OE lookup requires one decode token per request")
+    if tokens.numel() != requests.numel() * width:
+        raise ValueError("fused OE lookup requires a fixed token count per request")
     return _launch_lookup(
         None,
         tables,
@@ -397,6 +445,10 @@ def welm_oe_hash_lookup_npu(
         history=history,
         requests=requests,
         columns=columns,
+        width=width,
+        column_shift=column_shift,
+        predecessors=predecessors,
+        accept_lens=accept_lens,
         vocab_size=vocab_size,
         oe_vocab_sizes=vocab_sizes,
         block_rows=block_rows,

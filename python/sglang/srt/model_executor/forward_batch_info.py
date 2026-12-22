@@ -452,7 +452,7 @@ def prepare_welm_row_metadata(
     forward_batch: ForwardBatch, model_runner: ModelRunner
 ) -> None:
     """Prepare final row geometry after padding, or from a capture/warmup batch."""
-    model = getattr(model_runner.model, "model", None)
+    model = getattr(getattr(model_runner, "model", None), "model", None)
     if not hasattr(model, "has_mirror_tail"):
         return
     normal_rows = (
@@ -515,7 +515,7 @@ class DSV4OutCacheLoc:
 
 @dataclass
 class NgramEmbeddingInfo:
-    """Ngram embedding state for LongCat models."""
+    """Ngram embedding state for LongCat and WeLM models."""
 
     token_table: torch.Tensor
     column_starts: torch.Tensor
@@ -525,6 +525,11 @@ class NgramEmbeddingInfo:
     # Mask marking chunked (not-yet-finished) prefill requests whose sampled
     # pseudo next-token must NOT be written into the token table.
     skip_token_table_update: Optional[torch.Tensor] = None
+    # WeLM's linear MTP draft keeps proposals out of the committed token table.
+    draft_predecessors: tuple[Optional[torch.Tensor], Optional[torch.Tensor]] = (
+        None,
+        None,
+    )
 
     @classmethod
     def create(

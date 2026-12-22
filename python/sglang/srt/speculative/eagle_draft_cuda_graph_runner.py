@@ -21,7 +21,10 @@ from sglang.srt.layers.dp_attention import (
     set_is_extend_in_batch,
 )
 from sglang.srt.managers.overlap_utils import spec_relay_bypass_enabled
-from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+from sglang.srt.model_executor.forward_batch_info import (
+    ForwardBatch,
+    NgramEmbeddingInfo,
+)
 from sglang.srt.model_executor.forward_context import ForwardContext, forward_context
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
 from sglang.srt.model_executor.input_buffers import ForwardInputBuffers
@@ -563,6 +566,14 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
                 spec_info.capture_hidden_mode if spec_info else CaptureHiddenMode.NULL
             ),
         )
+        history = getattr(self.model_runner, "ngram_embedding_manager", None)
+        if history is not None and history.use_welm_token_table_kernels:
+            forward_batch.ngram_embedding_info = NgramEmbeddingInfo.create(
+                history.table, num_seqs, self.device
+            )
+            # Draft inputs come from topk_index. Reuse the spare input_ids
+            # buffer for the per-request bonus across graph replays.
+            spec_info.bonus_tokens = buffers.input_ids[:num_seqs]
         self.model_runner.runner_ids.bind_runner_slots(forward_batch)
         if (
             self.make_draft_step_fold is not None
@@ -732,6 +743,10 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
             forward_batch.positions,
             forward_batch.req_pool_indices,
         ]
+        history = getattr(self.model_runner, "ngram_embedding_manager", None)
+        if history is not None and history.use_welm_token_table_kernels:
+            copy_dsts.append(buffers.input_ids[:raw_bs])
+            copy_srcs.append(forward_batch.spec_info.bonus_tokens)
         if not _topk_in_place(forward_batch.spec_info, buffers):
             copy_dsts += [buffers.topk_p[:raw_bs], buffers.topk_index[:raw_bs]]
             copy_srcs += [

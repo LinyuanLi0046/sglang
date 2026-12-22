@@ -1,4 +1,4 @@
-"""One graph-recordable Triton launch for WeLM Full/SWA decode metadata."""
+"""One graph-recordable launch for WeLM decode and fixed-width MTP metadata."""
 
 import triton
 import triton.language as tl
@@ -62,11 +62,26 @@ def _store_page_block(
         )
 
 
+@triton.jit
+def _kv_length(
+    length, row, accepted, VERIFY_WIDTH: tl.constexpr, EXTEND_WIDTH: tl.constexpr
+):
+    # Verify appends the entire candidate chain to its prefix. Draft extend
+    # receives L + D, but only queries the last accepted row at L + accept - 1.
+    if VERIFY_WIDTH:
+        return tl.where(length > 0, length + VERIFY_WIDTH, 0)
+    if EXTEND_WIDTH:
+        count = tl.load(accepted + row, mask=length > 0, other=0)
+        return tl.where(count > 0, length - EXTEND_WIDTH + count, 0)
+    return tl.maximum(length, 0)
+
+
 @triton.jit(do_not_specialize=["input_slots"])
 def _welm_decode_metadata_kernel(
     req_table,
     req_ids,
     lengths,
+    accepted,
     slots,
     swa_map,
     full_pages,
@@ -83,13 +98,19 @@ def _welm_decode_metadata_kernel(
     PAGES: tl.constexpr,
     CONTEXT: tl.constexpr,
     REQ_ROWS: tl.constexpr,
+    VERIFY_WIDTH: tl.constexpr,
+    EXTEND_WIDTH: tl.constexpr,
     PAGE_SIZE: tl.constexpr,
     HAS_SWA: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
+    QUERY_WIDTH: tl.constexpr = VERIFY_WIDTH if VERIFY_WIDTH else 1
     page_tiles: tl.constexpr = triton.cdiv(PAGES, BLOCK)
     page_tasks: tl.constexpr = BATCH * page_tiles
-    num_tasks: tl.constexpr = page_tasks + triton.cdiv(MAX_BATCH, BLOCK)
+    # A smaller bucket must clear all shared lengths, while a wide verify
+    # chain can have more physical slots than there are requests in storage.
+    rows: tl.constexpr = max(MAX_BATCH, BATCH * QUERY_WIDTH)
+    num_tasks: tl.constexpr = page_tasks + triton.cdiv(rows, BLOCK)
     start = tl.program_id(0) * num_tasks // tl.num_programs(0)
     end = (tl.program_id(0) + 1) * num_tasks // tl.num_programs(0)
     lanes = tl.arange(0, BLOCK)
@@ -97,7 +118,9 @@ def _welm_decode_metadata_kernel(
         if task < page_tasks:
             row = task // page_tiles
             page = (task - row * page_tiles) * BLOCK + lanes
-            length = tl.load(lengths + row)
+            length = _kv_length(
+                tl.load(lengths + row), row, accepted, VERIFY_WIDTH, EXTEND_WIDTH
+            )
             request = tl.load(req_ids + row)
             _store_page_block(
                 req_table,
@@ -118,29 +141,38 @@ def _welm_decode_metadata_kernel(
             # Keep slot locals distinct from page locals: Triton merges names
             # across this runtime branch, including unused scalar/vector pairs.
             token = (task - page_tasks) * BLOCK + lanes
-            valid_token = token < BATCH
-            slot_row = token
-            slot_length = tl.load(lengths + slot_row, mask=valid_token, other=0)
-            # The local slot count can vary within one decode graph bucket.
-            supplied = token < input_slots
-            slot_full = tl.load(slots + token, mask=valid_token & supplied, other=0)
-            slot_full = tl.where(slot_length > 0, slot_full, 0)
-            tl.store(full_slots + token, slot_full, mask=valid_token)
-            tl.store(scatter_slots + token, slot_full, mask=valid_token)
-            if HAS_SWA:
-                valid_swa = valid_token & supplied & (slot_length > 0)
-                slot_mapped = tl.load(
-                    swa_map + slot_full, mask=valid_swa & (slot_full >= 0), other=0
-                )
-                slot_mapped = tl.where(
-                    valid_swa & (slot_full < 0), slot_full, slot_mapped
-                )
-                tl.store(swa_slots + token, slot_mapped, mask=valid_token)
-                tl.store(scatter_swa_slots + token, slot_mapped, mask=valid_token)
-            # Clear stale lengths from larger graphs using the masked load's zero.
+            valid_row = token < BATCH
+            row_length = tl.load(lengths + token, mask=valid_row, other=0)
+            kv_len = _kv_length(row_length, token, accepted, VERIFY_WIDTH, EXTEND_WIDTH)
+            q_len = tl.where(kv_len > 0, QUERY_WIDTH, 0)
             valid_length = token < MAX_BATCH
-            tl.store(used_q + token, (slot_length > 0).to(tl.int32), mask=valid_length)
-            tl.store(used_kv + token, tl.maximum(slot_length, 0), mask=valid_length)
+            tl.store(used_q + token, q_len, mask=valid_length)
+            tl.store(used_kv + token, kv_len, mask=valid_length)
+            # Only the target writes KV, including the NextN mirror. Its
+            # scatter buffers contain B * width slots, not one per request.
+            if slots is not None:
+                valid_token = token < BATCH * QUERY_WIDTH
+                if QUERY_WIDTH == 1:
+                    slot_length = row_length
+                else:
+                    slot_length = tl.load(
+                        lengths + token // QUERY_WIDTH, mask=valid_token, other=0
+                    )
+                supplied = valid_token & (token < input_slots) & (slot_length > 0)
+                # The dynamic BF16 and MXFP8 writers skip -1; 0 would let
+                # padded verify rows overwrite the same reserved cache line.
+                slot_full = tl.load(
+                    slots + token, mask=supplied, other=-1 if VERIFY_WIDTH else 0
+                )
+                tl.store(full_slots + token, slot_full, mask=valid_token)
+                tl.store(scatter_slots + token, slot_full, mask=valid_token)
+                if HAS_SWA:
+                    slot_mapped = tl.load(
+                        swa_map + slot_full, mask=supplied & (slot_full >= 0), other=0
+                    )
+                    slot_mapped = tl.where(slot_full < 0, slot_full, slot_mapped)
+                    tl.store(swa_slots + token, slot_mapped, mask=valid_token)
+                    tl.store(scatter_swa_slots + token, slot_mapped, mask=valid_token)
 
 
 def prepare_welm_decode_metadata(
@@ -153,6 +185,9 @@ def prepare_welm_decode_metadata(
     metadata,
     page_size,
     length_storage=None,
+    is_verify=False,
+    accepted=None,
+    extend_width=0,
 ):
     from sglang.kernels.welm_kernels_npu.launch_utils import _welmv4_1d_grid
 
@@ -163,13 +198,16 @@ def prepare_welm_decode_metadata(
     if max_batch == 0:
         return
     block = 128
-    num_tasks = batch * triton.cdiv(pages, block) + triton.cdiv(max_batch, block)
-    # All destinations belong to the existing graph metadata registry. Kernel
-    # specialization uses shapes only; no sequence length is read on the host.
+    width = metadata.max_q
+    num_tasks = batch * triton.cdiv(pages, block) + triton.cdiv(
+        max(max_batch, batch * width), block
+    )
+    # Specialize on graph geometry, not the number of live slots in the bucket.
     _welm_decode_metadata_kernel[_welmv4_1d_grid(num_tasks, seq_lens.device)](
         req_to_token,
         req_ids,
         seq_lens,
+        accepted,
         write_locs,
         swa_map,
         metadata.block_tables,
@@ -180,12 +218,14 @@ def prepare_welm_decode_metadata(
         length_storage.seq_lens,
         metadata.scatter_full,
         metadata.scatter_swa,
-        write_locs.numel(),
+        write_locs.numel() if write_locs is not None else 0,
         BATCH=batch,
         MAX_BATCH=max_batch,
         PAGES=pages,
         CONTEXT=req_to_token.shape[1],
         REQ_ROWS=req_to_token.shape[0],
+        VERIFY_WIDTH=width if is_verify else 0,
+        EXTEND_WIDTH=extend_width,
         PAGE_SIZE=page_size,
         HAS_SWA=swa_map is not None,
         BLOCK=block,

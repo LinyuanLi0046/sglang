@@ -41,6 +41,7 @@ class TestSparseKVGraphCapacity(CustomTestCase):
         plan = BudgetPlan.__new__(BudgetPlan)
         plan.resident_rows = 3
         backend = AscendAttnBackend.__new__(AscendAttnBackend)
+        backend.use_flash_attn = False
         backend.use_fused_sparse_kv = True
         backend.sparse_kv_manager = SimpleNamespace(budget=plan)
         with self.assertRaisesRegex(ValueError, "graph.*exceeds.*resident_rows=3"):
@@ -714,6 +715,7 @@ class TestMlaPrefixCacheDcp(CustomTestCase):
         cycles = (int(seq_lens.max()) + stride - 1) // stride
         mapping = torch.arange(3 * cycles * stride).reshape(3, -1)
         backend = AscendAttnBackend.__new__(AscendAttnBackend)
+        backend.use_flash_attn = False
         backend.use_quant_flash_attn = False
         backend.device = torch.device("cpu")
         backend.use_mla = True
@@ -948,6 +950,7 @@ class TestMlaPrefixFia(CustomTestCase):
             return x @ weight, None
 
         backend = AscendAttnBackend.__new__(AscendAttnBackend)
+        backend.use_flash_attn = False
         backend.dcp_size = 1
         backend.use_mla = True
         backend.use_fia = use_fia

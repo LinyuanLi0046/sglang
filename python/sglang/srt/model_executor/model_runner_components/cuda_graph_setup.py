@@ -576,10 +576,12 @@ def capture_prefill_graph(
             return result(eager_runner)
         return result(None)
 
-    # Draft models skip here during __init__; the eagle worker calls
-    # this method explicitly (force_for_draft_worker=True) after
-    # init_lm_head so graphs capture the final embedding weights.
-    if model_runner.is_draft_worker and not force_for_draft_worker:
+    # Eagle retries after sharing the final embedding weights. Drafts that
+    # consume per-batch target state (WeLM MTP) still need eager prefill.
+    if model_runner.is_draft_worker and (
+        not force_for_draft_worker
+        or not getattr(model_runner.model, "supports_prefill_cuda_graph", True)
+    ):
         return result(None)
 
     if model_runner.is_draft_worker and get_parallel().enable_prefill_cp:
@@ -711,7 +713,10 @@ def capture_prefill_graph(
         ):
             log_info_on_rank0(
                 logger,
-                "WeLM prefill graphs require native Flash, a Mirror tail, breakable BF16/ModelSlim execution, and no speculation, LoRA or two-batch overlap. Using eager prefill.",
+                "WeLM prefill graphs require native Flash, a Mirror tail, "
+                "breakable BF16/ModelSlim execution, and no LoRA or two-batch "
+                "overlap. Only bundled MTP is supported for speculative decoding. "
+                "Using eager prefill.",
             )
             return result(eager_runner)
 

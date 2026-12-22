@@ -1468,7 +1468,33 @@ def _handle_eagle_family(server_args: ServerArgs) -> None:
         )
 
     model_arch = model_config_of(server_args).hf_config.architectures[0]
-    if model_arch in [
+    welm_mtp = (
+        model_arch == "WeLMV4MoeForCausalLM" and cfg.speculative_algorithm == "EAGLE"
+    )
+    if welm_mtp:
+        # The target projects layer 48 K/V and shares its vocabulary with NextN.
+        if cfg.speculative_draft_model_path not in (None, cfg.model_path):
+            raise ValueError("WeLMv4 MTP loads the draft from --model-path.")
+        if cfg.speculative_token_map is not None:
+            raise ValueError("WeLMv4 MTP requires the full target vocabulary.")
+        if cfg.enable_multi_layer_eagle:
+            raise ValueError("WeLMv4 MTP reuses a single draft layer at every step.")
+        if cfg.speculative_eagle_topk not in (None, 1):
+            raise ValueError("WeLMv4 MTP requires --speculative-eagle-topk 1.")
+        steps = cfg.speculative_num_steps
+        if steps is None:
+            steps, _, _ = _auto_choose_speculative_params(server_args, model_arch)
+        if steps < 1 or cfg.speculative_num_draft_tokens not in (None, steps + 1):
+            raise ValueError("WeLMv4 MTP requires positive steps and steps + 1 tokens.")
+        declare_resolution(
+            server_args,
+            "_handle_eagle_family",
+            speculative_num_steps=steps,
+            speculative_eagle_topk=1,
+            speculative_num_draft_tokens=steps + 1,
+        )
+
+    if welm_mtp or model_arch in [
         "DeepseekV32ForCausalLM",
         "DeepseekV3ForCausalLM",
         "DeepseekV4ForCausalLM",
@@ -1502,7 +1528,7 @@ def _handle_eagle_family(server_args: ServerArgs) -> None:
                     speculative_draft_model_revision=cfg.revision,
                 )
         else:
-            if model_arch not in [
+            if not welm_mtp and model_arch not in [
                 "MistralLarge3ForCausalLM",
                 "PixtralForConditionalGeneration",
             ]:

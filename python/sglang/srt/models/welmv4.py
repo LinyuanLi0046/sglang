@@ -585,7 +585,7 @@ class WelmAttention(nn.Module):
 
 
 class WelmMoE(nn.Module):
-    def __init__(self, config, layer_id, quant_config, prefix):
+    def __init__(self, config, layer_id, quant_config, prefix, *, use_eplb):
         super().__init__()
         parallel = get_parallel()
         self.ep = parallel.moe_ep_size > 1
@@ -615,10 +615,20 @@ class WelmMoE(nn.Module):
                 else None
             )
 
+        # Router and checkpoint IDs stay logical. Only ordinary layers allocate
+        # physical replicas and load through the in-place placement table.
+        self.expert_location_dispatch_info = (
+            ExpertLocationDispatchInfo.init_new(layer_id) if use_eplb else None
+        )
         self.experts = get_moe_impl_class(quant_config)(
             layer_id=layer_id,
             top_k=self.top_k,
-            num_experts=config.num_experts,
+            num_experts=(
+                self.expert_location_dispatch_info.num_physical_experts
+                if use_eplb
+                else config.num_experts
+            ),
+            uses_expert_location=use_eplb,
             hidden_size=config.hidden_size,
             intermediate_size=config.moe_intermediate_size,
             quant_config=quant_config,
@@ -629,7 +639,6 @@ class WelmMoE(nn.Module):
         self.shared_expert = None
         self.shared_expert_gate = None
         self.prefill_megamoe = None
-        self.expert_location_dispatch_info = None
         if config.shared_expert_intermediate_size:
             self.shared_expert = WelmSharedExpert(
                 config,
@@ -672,7 +681,7 @@ class WelmMoE(nn.Module):
             if received is not None and padding_mask is None:
                 parallel = get_parallel()
                 counts = recorder.get_current_pass_local_count_buffer(
-                    num_experts=self.expert_bias.numel(),
+                    num_experts=self.experts.num_experts,
                     ep_rank=parallel.moe_ep_rank,
                     ep_size=parallel.moe_ep_size,
                 )
@@ -841,7 +850,9 @@ class _WelmSharedExpertOverlap:
 
 
 class WelmDecoderLayer(nn.Module):
-    def __init__(self, config, layer_id, quant_config, prefix, windows, pairs):
+    def __init__(
+        self, config, layer_id, quant_config, prefix, windows, pairs, *, use_eplb
+    ):
         super().__init__()
         self.layer_id = layer_id
         self.ppln = bool(
@@ -901,7 +912,9 @@ class WelmDecoderLayer(nn.Module):
         self.post_attention_layernorm = WelmV4FusedRMSNorm(
             hidden, eps=config.rms_norm_eps
         )
-        self.mlp = WelmMoE(config, layer_id, quant_config, add_prefix("mlp", prefix))
+        self.mlp = WelmMoE(
+            config, layer_id, quant_config, add_prefix("mlp", prefix), use_eplb=use_eplb
+        )
 
     def prepare_attention(self, hidden, residual):
         if not hidden.shape[0]:
@@ -1182,6 +1195,7 @@ class WelmModel(nn.Module):
         self.windows = get_welmv4_layerwise_sliding_windows(
             config, context_len=getattr(config, "context_len", None)
         )
+        self.eplb_end = self.first_mirror if get_exec().moe.enable_eplb else 0
         self.layers = nn.ModuleList(
             WelmDecoderLayer(
                 config,
@@ -1190,20 +1204,15 @@ class WelmModel(nn.Module):
                 add_prefix(f"layers.{i}", prefix),
                 self.windows,
                 self.pairs,
+                use_eplb=i < self.eplb_end,
             )
             for i in range(config.num_hidden_layers)
         )
         self.norm = WelmV4FusedRMSNorm(config.hidden_size, config.rms_norm_eps)
-        self.eplb_end = self.first_mirror if get_exec().moe.enable_eplb else 0
         if self.eplb_end and (
             quant_config is not None or self.norm.weight.dtype != torch.bfloat16
         ):
             raise ValueError("WeLM EPLB requires unquantized BF16 weights")
-        # Keep views into the in-place placement table across graph replays.
-        for i in range(self.eplb_end):
-            self.layers[i].mlp.expert_location_dispatch_info = (
-                ExpertLocationDispatchInfo.init_new(i)
-            )
         self.welm_megamoe = None
         if (
             self.ep
@@ -1612,15 +1621,20 @@ class WeLMV4MoeForCausalLM(nn.Module):
                 "WeLM EPLB requires single-node TP=EP=WORLD=4, PP=CP=DP=1 "
                 "and non-elastic ascend_ops"
             )
+        redundant = moe.ep_num_redundant_experts
+        if redundant < 0 or (config.num_experts + redundant) % parallel.moe_ep_size:
+            raise ValueError(
+                "WeLM EPLB requires non-negative --ep-num-redundant-experts "
+                "and a total physical expert count divisible by EP size"
+            )
         if (
-            moe.ep_num_redundant_experts
-            or moe.init_expert_location != "trivial"
+            moe.init_expert_location != "trivial"
             or moe.ep_dispatch_algorithm != "static"
             or moe.expert_distribution_recorder_mode != "stat"
             or moe.eplb_rebalance_layers_per_chunk is not None
         ):
             raise ValueError(
-                "WeLM EPLB requires zero redundant experts, trivial initial placement, "
+                "WeLM EPLB requires trivial initial placement, "
                 "static dispatch, stat recording and full-window rebalancing"
             )
         return ModelConfigForExpertLocation(

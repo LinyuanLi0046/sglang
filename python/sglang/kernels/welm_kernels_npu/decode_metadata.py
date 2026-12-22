@@ -62,7 +62,7 @@ def _store_page_block(
         )
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["input_slots"])
 def _welm_decode_metadata_kernel(
     req_table,
     req_ids,
@@ -77,12 +77,12 @@ def _welm_decode_metadata_kernel(
     used_kv,
     scatter_slots,
     scatter_swa_slots,
+    input_slots,
     BATCH: tl.constexpr,
     MAX_BATCH: tl.constexpr,
     PAGES: tl.constexpr,
     CONTEXT: tl.constexpr,
     REQ_ROWS: tl.constexpr,
-    INPUT_SLOTS: tl.constexpr,
     PAGE_SIZE: tl.constexpr,
     HAS_SWA: tl.constexpr,
     BLOCK: tl.constexpr,
@@ -121,7 +121,8 @@ def _welm_decode_metadata_kernel(
             valid_token = token < BATCH
             slot_row = token
             slot_length = tl.load(lengths + slot_row, mask=valid_token, other=0)
-            supplied = token < INPUT_SLOTS
+            # The local slot count can vary within one decode graph bucket.
+            supplied = token < input_slots
             slot_full = tl.load(slots + token, mask=valid_token & supplied, other=0)
             slot_full = tl.where(slot_length > 0, slot_full, 0)
             tl.store(full_slots + token, slot_full, mask=valid_token)
@@ -179,12 +180,12 @@ def prepare_welm_decode_metadata(
         length_storage.seq_lens,
         metadata.scatter_full,
         metadata.scatter_swa,
+        write_locs.numel(),
         BATCH=batch,
         MAX_BATCH=max_batch,
         PAGES=pages,
         CONTEXT=req_to_token.shape[1],
         REQ_ROWS=req_to_token.shape[0],
-        INPUT_SLOTS=write_locs.numel(),
         PAGE_SIZE=page_size,
         HAS_SWA=swa_map is not None,
         BLOCK=block,

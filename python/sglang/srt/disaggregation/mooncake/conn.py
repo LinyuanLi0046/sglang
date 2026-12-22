@@ -22,6 +22,7 @@ from sglang.srt.disaggregation.common.conn import (
     CommonKVManager,
     CommonKVReceiver,
     CommonKVSender,
+    PrefillServerInfo,
 )
 from sglang.srt.disaggregation.common.head_slice_layout import (
     draft_window_chunk_start,
@@ -120,6 +121,7 @@ from sglang.srt.runtime_context import (
     get_parallel,
     get_schedule,
     get_spec,
+    process_model_config,
 )
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.utils.network import NetworkAddress
@@ -157,6 +159,7 @@ class PeerBuffers(msgspec.Struct, frozen=True):
 
     remote: MooncakeRemoteBuffers
     keys: BufferKeys
+    welm_whole_pages: bool = False
 
 
 class _DcpEntryCopy(msgspec.Struct, frozen=True):
@@ -239,8 +242,18 @@ def _uses_flat_entry_layout(
     return mla_backend or force_flat or has_layer_ids or is_single_region_swa
 
 
+def _kv_replica_selection(
+    prefill_tp: int, decode_tp: int, kv_heads: int, decode_dp_rank: int
+) -> Tuple[int, int]:
+    # Consecutive prefill ranks replicate a head. If decode also replicates
+    # it, count only copies within this decode rank's candidate range.
+    replicas = prefill_tp // max(kv_heads, decode_tp)
+    return decode_dp_rank % replicas, replicas
+
+
 class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
     sender_trace_module = "mooncake"
+    _welm_kv_heads: Optional[int] = None
 
     # Implements teardown() below, so runtime PD role switching is supported.
     supports_role_switch = True
@@ -275,6 +288,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         self._peers: Dict[str, PeerBuffers] = {}
         self.register_buffer_to_engine()
         self.enable_staging = envs.SGLANG_DISAGG_STAGING_BUFFER.get()
+        self._welm_kv_heads = self._get_welm_kv_heads()
         self.draft_kv_tensors = None
         self._draft_head_packer = None
         self._draft_head_packer_lock = threading.Lock()
@@ -398,6 +412,79 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
 
     def init_engine(self):
         self.engine = get_mooncake_transfer_engine()
+
+    def _get_welm_kv_heads(self) -> Optional[int]:
+        """Head count shared by Full and SWA when both can use replica selection."""
+        if not (
+            self.attn_cp_size == self.pp_size == 1
+            and self.kv_args.state_types == [StateType.SWA]
+            and self.transfer_backend == "mooncake"
+            and get_device().device == "npu"
+            and envs.SGLANG_MOONCAKE_TRANSFER_ENGINE.get() == "te"
+            and not envs.ENABLE_ASCEND_TRANSFER_WITH_MOONCAKE.get()
+            and envs.MOONCAKE_PROTOCOL.get() == "rdma"
+            and "MC_FORCE_TCP" not in os.environ
+            and not self.enable_staging
+            and not get_memory().enable_unified_memory
+            and get_spec().speculative_algorithm is None
+        ):
+            return None
+
+        model = process_model_config()
+        if "WeLMV4MoeForCausalLM" not in (model.hf_config.architectures or ()):
+            return None
+        kv_heads = model.get_total_num_kv_heads()
+        if kv_heads != model.get_swa_num_kv_heads(1):
+            return None
+        return kv_heads if kv_heads < self.attn_tp_size * self.attn_dp_size else None
+
+    def _resolve_rank_mapping(self, info: PrefillServerInfo) -> None:
+        super()._resolve_rank_mapping(info)
+        if not (
+            self._welm_kv_heads is not None
+            and info.dp_size == info.attn_cp_size == info.pp_size == 1
+            and self.attn_dp_size > 1
+            and info.attn_tp_size == self.attn_tp_size * self.attn_dp_size
+        ):
+            return
+
+        offset, replicas = _kv_replica_selection(
+            info.attn_tp_size, self.attn_tp_size, self._welm_kv_heads, self.attn_dp_rank
+        )
+        info.real_tp_ranks = tuple(info.target_tp_ranks[offset::replicas])
+        info.required_prefill_response_num = len(info.real_tp_ranks)
+
+    def _can_send_welm_whole_pages(self, info: KVArgsRegisterInfo) -> bool:
+        """Check both KV pools once when importing a decode peer."""
+        if self._welm_kv_heads is None:
+            return False
+
+        # Both ranks must own one full head. A narrower decode TP needs
+        # multiple senders writing different head offsets into the same page.
+        dst_tp = info.dst_attn_tp_size
+        if not (
+            self.attn_dp_size == self.dcp_size == info.dst_dcp_size == 1
+            and self._welm_kv_heads <= dst_tp < self.attn_tp_size
+            and self.attn_tp_size % dst_tp == 0
+        ):
+            return False
+
+        dp_rank, local_rank = divmod(info.dst_tp_rank, dst_tp)
+        offset, replicas = _kv_replica_selection(
+            self.attn_tp_size, dst_tp, self._welm_kv_heads, dp_rank
+        )
+        kv = self.kv_args
+        return (
+            self.attn_tp_rank == local_rank * replicas + offset
+            and kv.swa_kv_cache_layout == "nhd"
+            and len(kv.kv_data_ptrs) == len(info.dst_kv_ptrs)
+            and kv.kv_item_lens == info.dst_kv_item_lens
+            and kv.kv_layer_ids == info.dst_kv_layer_ids
+            and len(info.dst_state_data_ptrs) == 1
+            and len(kv.state_data_ptrs[0]) == len(info.dst_state_data_ptrs[0])
+            and kv.state_item_lens == info.dst_state_item_lens
+            and kv.state_layer_ids == info.dst_state_layer_ids
+        )
 
     def _kv_args_registrations(self) -> List[Registration]:
         """KV, aux and state buffers; the transport dedups regions the unified
@@ -986,7 +1073,11 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         remote = self.transport.import_registration(
             session_id=mooncake_session_id, bases=bases
         )
-        return PeerBuffers(remote=remote, keys=keys)
+        return PeerBuffers(
+            remote=remote,
+            keys=keys,
+            welm_whole_pages=self._can_send_welm_whole_pages(decode_kv_args),
+        )
 
     def _kv_layout_mismatch(self, info: KVArgsRegisterInfo) -> Optional[str]:
         """Reject a decode peer whose KV page stride differs from ours.
@@ -2412,6 +2503,19 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             )
         return segment_jobs, draft_segment_jobs, draft_jobs
 
+    def _is_aux_writer(self, *, dst_tp_rank: int, dst_attn_tp_size: int) -> bool:
+        # Group zero already uses the first candidate as its aux writer.
+        if self._welm_kv_heads is None or dst_tp_rank < dst_attn_tp_size:
+            return super()._is_aux_writer(
+                dst_tp_rank=dst_tp_rank, dst_attn_tp_size=dst_attn_tp_size
+            )
+        dp_rank, local_rank = divmod(dst_tp_rank, dst_attn_tp_size)
+        offset, _ = _kv_replica_selection(
+            self.attn_tp_size, dst_attn_tp_size, self._welm_kv_heads, dp_rank
+        )
+        first = local_rank * (self.attn_tp_size // dst_attn_tp_size)
+        return self.attn_tp_rank == first + offset
+
     def send_aux(
         self,
         req: TransferInfo,
@@ -2725,6 +2829,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                     and not self.is_mla_backend
                     and not self.is_hybrid_mla_backend
                     and not is_replicated_state
+                    and not self._peers[req.mooncake_session_id].welm_whole_pages
                 )
                 if slice_kv_heads and st != StateType.SWA:
                     raise RuntimeError(
@@ -3421,6 +3526,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                             or self.is_hybrid_mla_backend
                             or self.attn_tp_size
                             == target_rank_registration_info.dst_attn_tp_size
+                            or self._peers[req.mooncake_session_id].welm_whole_pages
                         ):
                             ret = self.send_kvcache(
                                 req.mooncake_session_id,
@@ -4123,7 +4229,14 @@ class MooncakeKVSender(CommonKVSender):
 
 
 class MooncakeKVReceiver(CommonKVReceiver):
-    pass
+    def _build_registration_message(self) -> List[bytes]:
+        if self.prefill_info.real_tp_ranks is None:
+            return super()._build_registration_message()
+        # Full/SWA slicing takes the rank modulo attention TP. Preserve the
+        # DP group as well so prefill can identify the first real sender.
+        registration = self.kv_mgr._registration()
+        registration.dst_tp_rank = get_parallel().tp_rank
+        return mooncake_legacy.encode_register(registration)
 
 
 class MooncakeKVBootstrapServer(CommonKVBootstrapServer):

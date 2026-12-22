@@ -225,8 +225,22 @@ class NgramEmbeddingManager:
             self.use_welm_token_table_kernels
             and batch.forward_mode == ForwardMode.MIXED
         )
-        if batch.forward_mode == ForwardMode.EXTEND or mixed:
-            rows = zip(batch.reqs, batch.prefix_lens, batch.extend_lens, strict=True)
+        prebuilt = (
+            self.use_welm_token_table_kernels
+            and batch.forward_mode == ForwardMode.PREBUILT
+        )
+        if batch.forward_mode == ForwardMode.EXTEND or mixed or prebuilt:
+            if prebuilt:
+                # PD decode skips EXTEND. Seed the pending token and its n-1
+                # predecessors, including after retraction or slot reuse.
+                rows = (
+                    (req, len(req.full_untruncated_fill_ids) - 1, 1)
+                    for req in batch.reqs
+                )
+            else:
+                rows = zip(
+                    batch.reqs, batch.prefix_lens, batch.extend_lens, strict=True
+                )
             req_indices = batch.req_pool_indices
             if mixed:
                 # Decode rows already have device history. Only stage prefill rows.
@@ -238,7 +252,11 @@ class NgramEmbeddingManager:
             request_lengths = []
             for req, start, extend_len in rows:
                 end = start + extend_len
-                fill_ids = req.origin_input_ids + req.output_ids
+                fill_ids = (
+                    req.full_untruncated_fill_ids
+                    if prebuilt
+                    else req.origin_input_ids + req.output_ids
+                )
                 if start == 0:
                     tokens = fill_ids[start:end]
                     column_starts.append(0)

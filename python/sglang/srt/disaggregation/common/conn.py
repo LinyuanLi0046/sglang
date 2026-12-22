@@ -208,6 +208,8 @@ class PrefillServerInfo:
         self.prefill_http_port = (
             int(self.prefill_http_port) if self.prefill_http_port is not None else None
         )
+        # Decode-only subset of target_tp_ranks. Keep it out of the /route payload.
+        self.real_tp_ranks: Optional[Tuple[int, ...]] = None
 
 
 @dataclasses.dataclass
@@ -3169,8 +3171,13 @@ class CommonKVReceiver(BaseKVReceiver):
                                     target_tp_rank == self.target_tp_rank
                                     or self.target_tp_rank is None
                                 )
+                            elif len(self.target_tp_ranks) > 1:
+                                senders = self.prefill_info.real_tp_ranks
+                                bootstrap_info["is_dummy"] = (
+                                    senders is not None
+                                    and target_tp_rank not in senders
+                                )
                             else:
-                                # For non-MLA: all target_tp_ranks are selected real ranks
                                 bootstrap_info["is_dummy"] = False
                             logger.debug(
                                 f"Fetched bootstrap info: {bootstrap_info} for DP {self.prefill_dp_rank} CP {target_cp_rank} TP {target_tp_rank} PP {target_pp_rank}"
@@ -3330,13 +3337,16 @@ class CommonKVReceiver(BaseKVReceiver):
         sock, lock = cls._connect(na.to_tcp(), is_ipv6=na.is_ipv6)
         return sock, lock
 
+    def _build_registration_message(self) -> List[bytes]:
+        return self.kv_mgr.build_receiver_registration_message()
+
     def _register_kv_args(self) -> bool:
         if self.bootstrap_infos is None:
             return False
         if not self.bootstrap_infos:
             return True
 
-        message = self.kv_mgr.build_receiver_registration_message()
+        message = self._build_registration_message()
         for bootstrap_info in self.bootstrap_infos:
             if not self._send_bootstrap_message(
                 bootstrap_info=bootstrap_info,

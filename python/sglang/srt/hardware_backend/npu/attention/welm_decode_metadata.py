@@ -15,13 +15,13 @@ def _page_id(location, PAGE_SIZE: tl.constexpr):
     )
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["input_slots"])
 def _welm_decode_metadata_kernel(
     req_table, req_ids, lengths, slots, swa_map,
     full_pages, swa_pages, full_slots, swa_slots, used_q, used_kv,
-    attention_lengths,
+    attention_lengths, input_slots,
     BATCH: tl.constexpr, PAGES: tl.constexpr, CONTEXT: tl.constexpr,
-    REQ_ROWS: tl.constexpr, INPUT_SLOTS: tl.constexpr,
+    REQ_ROWS: tl.constexpr,
     PAGE_SIZE: tl.constexpr, WIDTH: tl.constexpr, DELTA: tl.constexpr,
     HAS_SWA: tl.constexpr, HAS_ATTENTION_LENGTHS: tl.constexpr,
     BLOCK: tl.constexpr,
@@ -64,7 +64,8 @@ def _welm_decode_metadata_kernel(
             valid_token = token < BATCH * WIDTH
             slot_row = token // WIDTH
             slot_length = tl.load(lengths + slot_row, mask=valid_token, other=0)
-            supplied = token < INPUT_SLOTS
+            # The local slot count can vary within one graph bucket on verify.
+            supplied = token < input_slots
             slot_full = tl.load(slots + token, mask=supplied, other=0)
             tl.store(full_slots + token, slot_full, mask=valid_token)
             if HAS_SWA:
@@ -105,9 +106,9 @@ def prepare_welm_decode_metadata(
         metadata.block_tables, metadata.block_tables_swa,
         metadata.full_out_cache_loc_int64, metadata.swa_out_cache_loc,
         metadata.welm_flash_seqused_q, metadata.welm_flash_seqused_kv,
-        attention_lens,
+        attention_lens, write_locs.numel(),
         BATCH=batch, PAGES=pages, CONTEXT=req_to_token.shape[1],
-        REQ_ROWS=req_to_token.shape[0], INPUT_SLOTS=write_locs.numel(),
+        REQ_ROWS=req_to_token.shape[0],
         PAGE_SIZE=page_size, WIDTH=query_width, DELTA=length_delta,
         HAS_SWA=swa_map is not None, HAS_ATTENTION_LENGTHS=attention_lens is not None,
         BLOCK=block,

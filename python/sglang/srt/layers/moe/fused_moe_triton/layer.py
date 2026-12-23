@@ -1479,13 +1479,18 @@ class FusedMoE(torch.nn.Module):
         return self.dispatcher.combine(combine_input=combine_input)
 
     def forward_local_ep_partial(
-        self, hidden_states: torch.Tensor, topk_output: TopKOutput
+        self,
+        hidden_states: torch.Tensor,
+        topk_output: TopKOutput,
+        *,
+        shared_overlap=None,
     ) -> torch.Tensor:
         """Run locally owned experts for an already-replicated token layout.
 
         This deliberately returns only this EP rank's routed-expert partial.
         The caller must sum it over the MoE EP group before consuming it or
-        adding a replicated shared-expert output.
+        adding a replicated shared-expert output. When provided, shared_overlap
+        launches activation alongside GMM1 and down projection alongside combine.
         """
         if self.local_ep_dispatcher is None:
             raise RuntimeError(
@@ -1504,7 +1509,11 @@ class FusedMoE(torch.nn.Module):
             hidden_states=hidden_states,
             topk_output=topk_output,
         )
+        if shared_overlap is not None:
+            shared_overlap.run_activation()
         combine_input = self.run_moe_core(dispatch_output=dispatch_output)
+        if shared_overlap is not None:
+            shared_overlap.run_down_proj()
 
         if self._dwdp_bound:
             dwdp_mgr.record_compute_and_prefetch_next(self.layer_id)

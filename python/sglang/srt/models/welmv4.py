@@ -963,6 +963,37 @@ def sigmoid_routing_function(
     return topk_scores, indices
 
 
+class _WelmSharedExpertOverlap:
+    """Stage a replicated shared expert around one local EP call."""
+
+    def __init__(self, moe, hidden_states, full_moe):
+        self.moe = moe
+        self.hidden_states = hidden_states
+        self.full_moe = full_moe
+        if full_moe is None:
+            self.intermediate, _ = process_shared_expert(
+                hidden_states, moe.shared_expert.gate_up_proj
+            )
+            self.activate = moe.shared_expert.activate
+        else:
+            self.intermediate = process_shared_expert(
+                hidden_states, full_moe["shared_gate_up"]
+            )
+            self.activate = full_moe["shared_act"]
+
+    def run_activation(self):
+        self.intermediate = process_shared_expert(self.intermediate, self.activate)
+
+    def run_down_proj(self):
+        self.output = process_shared_expert(self.intermediate, self._down_proj)
+
+    def _down_proj(self, act):
+        if self.full_moe is not None:
+            return self.full_moe["shared_down"](self.hidden_states, act)
+        output, _ = self.moe.shared_expert.down_proj(act)
+        return self.moe._apply_shared_gate(self.hidden_states, output)
+
+
 class Qwen2MoeSparseMoeBlock(nn.Module):
 
     def __init__(
@@ -1226,6 +1257,16 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
                 ),
                 external_scope=True,
             )
+            if use_local_ep and envs.SGLANG_NPU_USE_MULTI_STREAM.get():
+                # Keep stream waits outside the compiled tensor regions.
+                for key, fn in {
+                    "shared_gate_up": self._npu_moe_shared_gate_up,
+                    "shared_act": self.shared_expert.activate,
+                    "shared_down": self._npu_moe_shared_down,
+                }.items():
+                    regions[key] = NpuCompileRegion(
+                        name + "." + key, fn, external_scope=True
+                    )
             if not use_local_ep or self.npu_whole_model_enabled:
                 regions["merge"] = NpuCompileRegion(
                     name + ".merge", self._npu_moe_merge, external_scope=True
@@ -1262,16 +1303,19 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
         # These bias-free linears do not gather/reduce their output. Reuse their
         # loaded kernels and activation without process-group contexts in FX;
         # TP returns a partial, while EP uses replicated shared weights.
-        shared = self.shared_expert
-        gate_up = shared.gate_up_proj.quant_method.apply(
-            shared.gate_up_proj, hidden_states, bias=None
+        gate_up = self._npu_moe_shared_gate_up(hidden_states)
+        return self._npu_moe_shared_down(
+            hidden_states, self.shared_expert.activate(gate_up)
         )
-        output = shared.down_proj.quant_method.apply(
-            shared.down_proj, shared.activate(gate_up), bias=None
-        )
-        if self.shared_expert_gate is not None:
-            output = F.sigmoid(self.shared_expert_gate(hidden_states)) * output
-        return output
+
+    def _npu_moe_shared_gate_up(self, hidden_states):
+        proj = self.shared_expert.gate_up_proj
+        return proj.quant_method.apply(proj, hidden_states, bias=None)
+
+    def _npu_moe_shared_down(self, hidden_states, act):
+        proj = self.shared_expert.down_proj
+        output = proj.quant_method.apply(proj, act, bias=None)
+        return self._apply_shared_gate(hidden_states, output)
 
     @staticmethod
     def _npu_moe_merge(experts_output, shared_output, inplace):
@@ -1291,6 +1335,9 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
             shared_output = self.shared_expert(hidden_states)
         else:
             shared_output = self.shared_expert.forward_from_gate_up(gate_up)
+        return self._apply_shared_gate(hidden_states, shared_output)
+
+    def _apply_shared_gate(self, hidden_states, shared_output):
         if self.shared_expert_gate is not None:
             shared_output = (
                 F.sigmoid(self.shared_expert_gate(hidden_states)) * shared_output
@@ -1438,6 +1485,7 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
         num_tokens, hidden_dim = hidden_states.shape
         hidden_states = hidden_states.view(-1, hidden_dim)
         shared_output = None
+        staged_shared = None
         shared_gate_up = None
         # The caller already checked the MegaMoE mode, threshold and capacity.
         shared_kwargs = (
@@ -1611,12 +1659,18 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
                         hidden_states, self.gate.weight
                     )
                 if enable_npu_decode_like_dual_stream:
-                    # Start after the router Cube GEMM. The shared expert overlaps
-                    # routing, dispatch, and the routed-expert path until final add;
-                    # both paths only read the original hidden_states storage.
-                    shared_output = process_shared_expert(
-                        hidden_states, shared_forward
-                    )
+                    # Keep gate/up after the router. Only local EP Decode and
+                    # Mirror release the remaining stages around the routed FFN.
+                    if use_welm_local_ep_moe and (
+                        not is_prefill_batch or is_kv_mirror_prefill
+                    ):
+                        staged_shared = _WelmSharedExpertOverlap(
+                            self, hidden_states, full_moe
+                        )
+                    else:
+                        shared_output = process_shared_expert(
+                            hidden_states, shared_forward
+                        )
                 if enable_npu_megamoe_shared_gate_up_overlap:
                     # The helper makes the shared stream wait for the router GEMM
                     # and input sanitization, then returns without blocking TopK.
@@ -1755,8 +1809,10 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
                         "layout, but use_reduce_scatter is enabled."
                     )
                 experts_output = self.experts.forward_local_ep_partial(
-                    hidden_states, topk_output
+                    hidden_states, topk_output, shared_overlap=staged_shared
                 )
+                if staged_shared is not None:
+                    shared_output = staged_shared.output
             else:
                 experts_output = self.experts(hidden_states, topk_output)
             if (

@@ -234,6 +234,65 @@ def write_mirror_kv(attention, positions, raw_kv):
     backend.write_welm_prefill_kv(attention.attn, k, v)
 
 
+def gather_sharded_tail(hidden, residual, tails, dummy=None):
+    # Each tail belongs to one contiguous RS shard. Restore only those rows
+    # on every rank, with a single FP32 sum for gate and residual.
+    parallel = get_parallel()
+    rows = hidden.shape[0]
+    local = tails - parallel.attn_tp_rank * rows
+    safe = local.clamp(0, rows - 1)
+    drop = local != safe
+    if dummy is not None:
+        drop = drop | dummy
+    packed = torch.stack(
+        (hidden.index_select(0, safe).float(), residual.index_select(0, safe).float())
+    )
+    packed.masked_fill_(drop[None, :, None], 0)
+    return parallel.attn_tp_group.all_reduce(packed)
+
+
+def prepare_prefill_tail(
+    attention, hidden, residual, positions, batch, mirror_kv, *, plan, sharded, graph
+):
+    """Finish full-row work, then hand the tail to graph two or continue eagerly."""
+    rows = positions.shape[0]
+    q = None
+    if attention.mirror_source is None:
+        # Cutting at the last ordinary layer still requires full QKV. Keep
+        # the local gate input since split AG packs chunks out of token order.
+        qkv_input = hidden
+        if sharded and (plan is None or not plan.gather_input):
+            qkv_input = attn_tp_gather(hidden, owned=True)[:rows]
+        (q, k, v, written), _ = attention.prepare_qkv(
+            qkv_input, positions, batch, mirror_kv, tail=None, plan=plan
+        )
+        if not written:
+            get_attn_backend().write_welm_prefill_kv(attention.attn, k, v)
+        # Fused QKV returns [T, Hq], standalone RoPE returns [T, Nq, D].
+        q = q.view(rows, -1)
+    elif sharded:
+        hidden = attn_tp_gather(hidden, owned=True)[:rows]
+        residual = attn_tp_gather(residual, owned=True)[:rows]
+        sharded = False
+
+    if graph is not None:
+        graph.finish_prompt(hidden, residual, positions, mirror_kv, q, sharded)
+        return None
+
+    # Eager consumers rotate full K and tail Q together using the original positions.
+    tails = batch.extend_seq_lens.cumsum(0) - 1
+    if sharded:
+        reduced = gather_sharded_tail(hidden, residual, tails)
+        hidden = reduced[0].to(hidden.dtype)
+        residual = reduced[1].to(residual.dtype)
+    else:
+        hidden = hidden[tails]
+        residual = residual[tails]
+    if q is not None:
+        q = q.index_select(0, tails)
+    return hidden, residual, tails, q
+
+
 def _forward_fallback_npu(
     attention: "WelmAttention",
     positions: torch.Tensor,

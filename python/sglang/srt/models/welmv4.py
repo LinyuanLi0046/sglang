@@ -85,6 +85,7 @@ if is_npu():
         forward_gqa_prepare_npu,
         prepare_mirror_query,
         prepare_prefill_qkv_overlap,
+        prepare_prefill_tail,
     )
     from sglang.srt.hardware_backend.npu.modules.welm_prefill_overlap import (
         WelmPrefillOverlap,
@@ -549,8 +550,9 @@ class WelmAttention(nn.Module):
         plan=None,
         prepared_q=None,
     ):
-        if mirror_kv is None:
-            # Graph two always reads cached KV. Only consumers still need Q.
+        if prepared_q is not None or mirror_kv is None:
+            # The last ordinary layer has already projected Q and written KV.
+            # Graph consumers also read cached KV, but still need to project Q.
             q = prepared_q
             if q is None:
                 q = prepare_mirror_query(self, positions, hidden)
@@ -1154,17 +1156,18 @@ class WelmModel(nn.Module):
         self.has_mirror_tail = bool(self.pairs) and set(self.pairs.values()) == set(
             range(self.first_mirror, config.num_hidden_layers)
         )
-        # All Prompt buckets must hand off at the same point to a shared B graph.
-        self.mirror_graph_start = self.first_mirror
+        # Eager and both prefill graphs use the same first single-query layer.
+        self.first_tail_layer = self.first_mirror
         if (
             self.has_mirror_tail
             and self.first_mirror > 0
             and quant_config is None
+            and self.embed_tokens.weight.dtype == torch.bfloat16
             and not parallel.attn_dp_enabled
             and parallel.attn_tp_size == parallel.moe_ep_size == 4
             and get_disagg().disaggregation_mode != "decode"
         ):
-            self.mirror_graph_start -= 1
+            self.first_tail_layer -= 1
         self.windows = get_welmv4_layerwise_sliding_windows(
             config, context_len=getattr(config, "context_len", None)
         )
@@ -1336,7 +1339,7 @@ class WelmModel(nn.Module):
                 forward_batch.batch_size
             )
             mirror_kv = None
-            layers = self.layers[self.mirror_graph_start :]
+            layers = self.layers[self.first_tail_layer :]
         else:
             oe_ids = (
                 prefill_graph.oe_view(ids.numel())
@@ -1373,7 +1376,7 @@ class WelmModel(nn.Module):
             # The resumed ordinary layer uses Mirror rows and transport, but
             # keeps its own attention weights, KV cache and window.
             mirror = mirror_phase or layer.layer_id >= self.first_mirror
-            resume = mirror_phase and layer.layer_id == self.mirror_graph_start
+            resume = mirror_phase and layer.layer_id == self.first_tail_layer
             prepared_q = tail_q if resume else None
             prefetch = (
                 self.enable_weight_prefetch and rows > 0 and (not group_extend or mirror)
@@ -1389,12 +1392,9 @@ class WelmModel(nn.Module):
                 plan = self.prefill_overlap.plan(
                     layer.self_attn, hidden, rows, previous_sharded, overlap_buffers
                 )
-            if (
-                prefill_graph is not None
-                and row_metadata.can_trim
-                and layer.layer_id == self.mirror_graph_start
-            ):
-                prefill_graph.finish_prompt(
+            if row_metadata.can_trim and layer.layer_id == self.first_tail_layer:
+                tail_inputs = prepare_prefill_tail(
+                    layer.self_attn,
                     hidden,
                     residual,
                     positions,
@@ -1402,18 +1402,19 @@ class WelmModel(nn.Module):
                     mirror_kv,
                     plan=plan,
                     sharded=previous_sharded,
+                    graph=prefill_graph,
                 )
-                return None
-            if previous_sharded and rows and (plan is None or not plan.gather_input):
-                hidden = attn_tp_gather(hidden, owned=True)[:rows]
-            if row_metadata.can_trim and layer.layer_id == self.first_mirror:
-                if previous_sharded:
-                    residual = attn_tp_gather(residual, owned=True)[:rows]
-                    previous_sharded = False
-                tail = forward_batch.extend_seq_lens.cumsum(0) - 1
-                hidden = hidden[tail]
-                residual = residual[tail]
+                if prefill_graph is not None:
+                    return None
+                hidden, residual, tail, prepared_q = tail_inputs
                 rows = tail.numel()
+                # Eager continues here with replicated rows, just like graph two.
+                previous_sharded = False
+                mirror = True
+                plan = None
+                prefetch = self.enable_weight_prefetch
+            elif previous_sharded and rows and (plan is None or not plan.gather_input):
+                hidden = attn_tp_gather(hidden, owned=True)[:rows]
             geometry = (
                 row_metadata.mirror
                 if group_extend and mirror

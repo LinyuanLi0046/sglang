@@ -487,7 +487,11 @@ class WelmPrefillGraphAdapter:
             # with actual tail writes record a node or enqueue a notify wait.
             for _ in range(0, len(self.model.pairs), self._kv_group_width):
                 events.append(_ExternalEvent(self._event_api))
-        runner.backend.capture_one(key, run_once, capture_inputs=fb)
+            md.welm_kv_ready = self.record_kv
+        try:
+            runner.backend.capture_one(key, run_once, capture_inputs=fb)
+        finally:
+            md.welm_kv_ready = None
         if self._kv_group_width and not mirror and key not in self.layer_groups:
             raise RuntimeError(f"WeLM Prompt {key} missed Mirror KV grouping")
         if self._capture_events:

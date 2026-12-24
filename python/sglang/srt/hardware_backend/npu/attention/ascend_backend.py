@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, List, Optional
+from typing import TYPE_CHECKING, Callable, List, Optional
 
 import torch
 import torch_npu
@@ -195,6 +195,7 @@ class ForwardMetadata:
     schedules: dict = field(default_factory=dict)
     # Graph-bound schedule storage, refreshed out of graph on every replay.
     schedule_buffers: dict | None = None
+    welm_kv_ready: Callable[[int], None] | None = None
 
 
 class AscendAttnMaskBuilder:
@@ -2764,6 +2765,9 @@ class AscendAttnBackend(AttentionBackend):
         window_pool = self._is_swa_layer(layer)
         if save_kv_cache:
             self._write_flash_kv(kv_layer, layer, k, v, skip_negative_slots)
+        # Fused QKV has already written the cache. Both paths can signal before Flash.
+        if forward_metadata.welm_kv_ready is not None:
+            forward_metadata.welm_kv_ready(layer.layer_id)
         if mirror_prefill:
             if forward_metadata.mirror_q is None:
                 forward_metadata.mirror_q = (

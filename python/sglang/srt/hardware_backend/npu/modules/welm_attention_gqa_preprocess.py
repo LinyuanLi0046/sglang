@@ -25,12 +25,18 @@ if TYPE_CHECKING:
     from sglang.srt.models.welmv4 import WelmAttention
 
 
-QkvResult = Tuple[torch.Tensor, torch.Tensor, torch.Tensor, bool]
+QkvResult = Tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor], bool]
 
 
 @lru_cache(None)
 def _get_welm_fused_qkv_program(
-    device, qkv_width, num_slots, max_pos, positions_contiguous, rank_chunk=False
+    device,
+    qkv_width,
+    num_slots,
+    max_pos,
+    mirror_num_slots,
+    positions_contiguous,
+    rank_chunk=False,
 ):
     from sglang.kernels.welm_kernels_npu.fused_qkv_proj_norm_rope_cache import (
         compile_aot,
@@ -42,6 +48,7 @@ def _get_welm_fused_qkv_program(
         qkv_width,
         num_slots,
         max_pos,
+        mirror_num_slots=mirror_num_slots,
         return_v=True,
         positions_contiguous=positions_contiguous,
     )
@@ -49,7 +56,13 @@ def _get_welm_fused_qkv_program(
 
 @lru_cache(None)
 def _get_welm_fused_qkv_mx_program(
-    device, qkv_width, num_slots, max_pos, positions_contiguous, rank_chunk=False
+    device,
+    qkv_width,
+    num_slots,
+    max_pos,
+    mirror_num_slots,
+    positions_contiguous,
+    rank_chunk=False,
 ):
     from sglang.kernels.welm_kernels_npu.fused_qkv_proj_norm_rope_cache_mx import (
         compile_aot_mx,
@@ -61,6 +74,7 @@ def _get_welm_fused_qkv_mx_program(
         qkv_width,
         num_slots,
         max_pos,
+        mirror_num_slots=mirror_num_slots,
         return_v=True,
         positions_contiguous=positions_contiguous,
     )
@@ -154,6 +168,41 @@ def _get_kv_cache_and_slots(attention: "WelmAttention", forward_batch: "ForwardB
     )
     # A missing slot mapping takes the existing unfused path for each kernel ABI.
     return buffers if buffers is not None else (None, None, None)
+
+
+class MirrorKVState:
+    """Per-forward source outputs. None means the consumer cache is ready."""
+
+    def __init__(self, layers, batch):
+        self.layers = layers
+        self.batch = batch
+        self.raw: dict[int, tuple[torch.Tensor, torch.Tensor] | None] = {}
+        self.tail_positions = None
+        # TP4 decode shares the dynamic kernel but still consumes raw K/V.
+        self.can_write = batch.welm_row_metadata.can_trim and batch.forward_mode in (
+            ForwardMode.EXTEND,
+            ForwardMode.MIXED,
+        )
+
+    def write_target(self, source, rows):
+        consumer = self.layers[source.mirror_consumer].self_attn
+        if (
+            consumer.rotary_emb is not source.rotary_emb
+            or consumer.k_norm is None
+            or consumer.k_norm.eps != source.k_norm.eps
+            or consumer.k_norm.weight.dtype != torch.bfloat16
+        ):
+            return None
+        # Full and SWA layers can have different physical slots and capacities.
+        k, v, slots = _get_kv_cache_and_slots(consumer, self.batch)
+        if slots is None or slots.shape != (rows,) or k.dtype != torch.bfloat16:
+            return None
+        return (
+            k.view(-1, consumer.head_dim),
+            v.view(-1, consumer.head_dim),
+            consumer.k_norm.weight.data.view(1, consumer.head_dim),
+            slots.to(torch.int64),
+        )
 
 
 def _static_decode_abi_supported(
@@ -279,7 +328,7 @@ def prepare_prefill_tail(
         graph.finish_prompt(hidden, residual, positions, mirror_kv, q, sharded)
         return None
 
-    # Eager consumers rotate full K and tail Q together using the original positions.
+    # Keep full positions for consumers whose source produced raw KV.
     tails = batch.extend_seq_lens.cumsum(0) - 1
     if sharded:
         reduced = gather_sharded_tail(hidden, residual, tails)
@@ -314,7 +363,7 @@ def _forward_fallback_npu(
         q, k, v, raw_k, raw_v = packed.split(
             [attention.q_size] + [attention.kv_size] * 4, -1
         )
-        mirror_kv[attention.layer_id] = (raw_k, raw_v)
+        mirror_kv.raw[attention.layer_id] = (raw_k, raw_v)
 
     if attention.q_norm is not None:
         q = attention.q_norm(
@@ -410,7 +459,7 @@ def _forward_static_decode_npu(
         float(attention.k_norm.eps),
     )
     if has_mirror:
-        mirror_kv[attention.layer_id] = (raw_k, raw_v)
+        mirror_kv.raw[attention.layer_id] = (raw_k, raw_v)
     return q, k, v, True
 
 
@@ -520,12 +569,16 @@ def _run_fused_qkv(
         weights = (weight.data,)
         get_program = _get_welm_fused_qkv_program
 
+    target = None
+    if has_mirror and mirror_kv.can_write:
+        target = mirror_kv.write_target(attention, num_tokens)
     cos_sin_cache = attention.rotary_emb.cos_sin_cache
     program_args = (
         hidden.device,
         weights[0].shape[0],
         k_cache.shape[0],
         cos_sin_cache.shape[0],
+        target[0].shape[0] if target is not None else 0,
     )
     slices = plan.ag_slices if plan is not None else ()
     if slices:
@@ -545,22 +598,31 @@ def _run_fused_qkv(
     q = hidden.new_empty((num_tokens, attention.q_size))
     k = hidden.new_empty((num_tokens, attention.kv_size))
     v = hidden.new_empty((num_tokens, attention.kv_size))
-    mirror_rows = num_tokens if has_mirror else 1
-    raw_k = hidden.new_empty((mirror_rows, attention.kv_size))
-    raw_v = hidden.new_empty((mirror_rows, attention.kv_size))
+    gamma = attention.k_norm.weight.data.view(1, attention.head_dim)
+    slots = slots.to(torch.int64)
+    if target is not None:
+        mirror_k, mirror_v, mirror_gamma, mirror_slots = target
+    else:
+        mirror_rows = num_tokens if has_mirror else 1
+        mirror_k = hidden.new_empty((mirror_rows, attention.kv_size))
+        mirror_v = hidden.new_empty((mirror_rows, attention.kv_size))
+        # The non-writing specializations compile out both extra inputs.
+        mirror_gamma, mirror_slots = gamma, slots
     args = (
         *weights,
-        attention.k_norm.weight.data.view(1, attention.head_dim),
+        gamma,
         positions.to(torch.int64),
         cos_sin_cache,
-        slots.to(torch.int64),
+        slots,
         q,
         k,
         v,
-        raw_k,
-        raw_v,
+        mirror_k,
+        mirror_v,
         k_cache,
         v_cache,
+        mirror_gamma,
+        mirror_slots,
         float(attention.k_norm.eps),
     )
     gate_input = None
@@ -587,7 +649,9 @@ def _run_fused_qkv(
                 *args,
             )
     if has_mirror:
-        mirror_kv[attention.layer_id] = (raw_k, raw_v)
+        mirror_kv.raw[attention.layer_id] = (
+            None if target is not None else (mirror_k, mirror_v)
+        )
     return (q, k, v, True), gate_input
 
 
@@ -658,7 +722,12 @@ def _forward_mirror_npu(
     mirror_kv,
     tail,
 ) -> QkvResult:
-    mirror_input = mirror_kv.pop(attention.mirror_source)
+    mirror_input = mirror_kv.raw.pop(attention.mirror_source)
+    if mirror_input is None:
+        if mirror_kv.tail_positions is None:
+            mirror_kv.tail_positions = positions.index_select(0, tail)
+        q = prepare_mirror_query(attention, mirror_kv.tail_positions, hidden_states)
+        return q, None, None, True
     if (
         hidden_states.shape[0] == 0
         or not forward_batch.forward_mode.is_decode()

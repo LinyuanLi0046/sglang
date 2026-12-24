@@ -191,12 +191,12 @@ class WelmPrefillGraphAdapter:
         return None if self.oe_ids is None else self.oe_ids[:, :t]
 
     def finish_prompt(self, hidden, residual, positions, mirror_kv, q, sharded):
-        """Graph two only receives tail positions, so write all consumer KV here."""
+        """Finish any consumer KV not already written by a fused source."""
         model = self.model
         for source, consumer in model.pairs.items():
-            write_mirror_kv(
-                model.layers[consumer].self_attn, positions, mirror_kv.pop(source)
-            )
+            raw_kv = mirror_kv.raw.pop(source)
+            if raw_kv is not None:
+                write_mirror_kv(model.layers[consumer].self_attn, positions, raw_kv)
         self._store_tail_inputs(hidden, residual, positions, q, sharded)
 
     def _store_tail_inputs(self, hidden, residual, positions, q, sharded):

@@ -82,6 +82,7 @@ if is_npu():
         wait_cmo_stream,
     )
     from sglang.srt.hardware_backend.npu.modules.welm_attention_gqa_preprocess import (
+        MirrorKVState,
         forward_gqa_prepare_npu,
         prepare_mirror_query,
         prepare_prefill_qkv_overlap,
@@ -1349,7 +1350,7 @@ class WelmModel(nn.Module):
             hidden = self.embed(ids, forward_batch, input_embeds, oe_ids)
             residual = None
             tail_q = None
-            mirror_kv = {}
+            mirror_kv = MirrorKVState(self.layers, forward_batch)
             layers = self.layers
         tp = parallel.attn_tp_size
         rows = hidden.shape[0]

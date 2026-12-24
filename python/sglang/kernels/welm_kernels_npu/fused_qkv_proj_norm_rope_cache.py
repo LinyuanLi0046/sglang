@@ -18,8 +18,8 @@
     ├── [1536:1792] K head      : RMSNorm → 尾 64 RoPE ─┬─────► k(M,256)      ► FA
     │                                                 └─────► k_cache[slot]  (散写)
     ├── [1792:2048] V head      : fp32→bf16 RN ──────────────► v_cache[slot]  (散写, 不物化 v)
-    ├── [2048:2304] mirror_k    : 直通 ──────────────────────► mirror_k(M,256) (KVMirror 激活)
-    └── [2304:2560] mirror_v    : 直通 ──────────────────────► mirror_v(M,256) (KVMirror 激活)
+    ├── [2048:2304] mirror_k    : 直通输出或 RMSNorm → RoPE → Consumer K Cache
+    └── [2304:2560] mirror_v    : 直通输出或写入 Consumer V Cache
 
 qkv 中间张量彻底消除:L0C fp32 经 split-M FIXPIPE 直达 AIV 的
 UB RingBuffer,epilogue 就地消费.
@@ -141,6 +141,7 @@ class FusedQkvProjNormRopeCacheKernel:
         has_mirror: bool = True,
         positions_contiguous: bool = True,
         rank_chunk_layout: bool = False,
+        write_mirror_cache: bool = False,
     ):
         # Trace-time constants: fold the optional v materialization, the
         # mirror block-store, and the cos/sin load mode away before IR
@@ -155,6 +156,7 @@ class FusedQkvProjNormRopeCacheKernel:
         self.has_mirror = bool(has_mirror)
         self.positions_contiguous = bool(positions_contiguous)
         self.rank_chunk_layout = bool(rank_chunk_layout)
+        self.write_mirror_cache = bool(write_mirror_cache)
 
     @jit
     def _rope_q(self, in_ch, out_ch, cs_ch, cur_rows):
@@ -413,6 +415,8 @@ class FusedQkvProjNormRopeCacheKernel:
         gm_mv: Tensor,
         gm_k_cache: Tensor,
         gm_v_cache: Tensor,
+        gm_mirror_gamma: Tensor,
+        gm_mirror_slot: Tensor,
         epsilon,
     ):
         """The shared device body is inlined at trace time."""
@@ -430,6 +434,8 @@ class FusedQkvProjNormRopeCacheKernel:
             gm_mv,
             gm_k_cache,
             gm_v_cache,
+            gm_mirror_gamma,
+            gm_mirror_slot,
             epsilon,
             0,
             0,
@@ -451,6 +457,8 @@ class FusedQkvProjNormRopeCacheKernel:
         gm_mv: Tensor,
         gm_k_cache: Tensor,
         gm_v_cache: Tensor,
+        gm_mirror_gamma: Tensor,
+        gm_mirror_slot: Tensor,
         epsilon,
         full_local_rows,
         chunk_local_rows,
@@ -471,6 +479,8 @@ class FusedQkvProjNormRopeCacheKernel:
             gm_mv,
             gm_k_cache,
             gm_v_cache,
+            gm_mirror_gamma,
+            gm_mirror_slot,
             epsilon,
             full_local_rows,
             chunk_local_rows,
@@ -493,6 +503,8 @@ class FusedQkvProjNormRopeCacheKernel:
         gm_mv: Tensor,
         gm_k_cache: Tensor,
         gm_v_cache: Tensor,
+        gm_mirror_gamma: Tensor,
+        gm_mirror_slot: Tensor,
         epsilon,
         full_local_rows,
         chunk_local_rows,
@@ -570,11 +582,11 @@ class FusedQkvProjNormRopeCacheKernel:
                 q_span = gm_q[output_base : output_base + m_rows, None]
                 k_span = gm_k[output_base : output_base + m_rows, None]
                 v_span = gm_v[output_base : output_base + m_rows, None]
-                if const_expr(self.has_mirror):
+                # Only raw outputs are dense. Cache addresses use global slots.
+                if const_expr(self.has_mirror and not self.write_mirror_cache):
                     mk_span = gm_mk[output_base : output_base + m_rows, None]
                     mv_span = gm_mv[output_base : output_base + m_rows, None]
                 else:
-                    # Plain-layer one-row stand-ins must not use global offsets.
                     mk_span = gm_mk
                     mv_span = gm_mv
             else:
@@ -608,11 +620,15 @@ class FusedQkvProjNormRopeCacheKernel:
             else:
                 meta_row0 = row0
 
-            # Preserve the existing per-item gamma preload.
+            # K and mirror K occupy separate units and can share this UB tile.
+            if const_expr(self.write_mirror_cache):
+                gamma = gm_mirror_gamma if u == UNIT_MK else gm_gamma
+            else:
+                gamma = gm_gamma
             gamma_w = gamma_ch.next_write()
             mem_copy(
                 tile_slice(gamma_w, (1, HEAD_DIM), (0, 0)),
-                tile_slice(gm_gamma, (1, HEAD_DIM), (0, 0)),
+                tile_slice(gamma, (1, HEAD_DIM), (0, 0)),
             )
 
             # Vec-side preload for this item (this AIV's cos/sin rows);
@@ -755,10 +771,26 @@ class FusedQkvProjNormRopeCacheKernel:
                             tile_slice(out_r, (1, HEAD_DIM), (r, 0)),
                         )
             else:
-                self._cast_rows(cv_r, out_w, rows_here)
+                if const_expr(self.write_mirror_cache):
+                    if u == UNIT_MK:
+                        self._norm_rope_k(
+                            cv_r, out_w, cs_r, gamma_w, rows_here, AVG, epsilon
+                        )
+                    else:
+                        self._cast_rows(cv_r, out_w, rows_here)
+                else:
+                    self._cast_rows(cv_r, out_w, rows_here)
                 out_r = out_ch.next_read()
                 gm_m = mk_span if u == UNIT_MK else mv_span
-                if const_expr(self.has_mirror):
+                if const_expr(self.write_mirror_cache):
+                    for r in range(rows_here):
+                        slot = gm_mirror_slot[meta_row0 + r]
+                        if slot != -1:
+                            mem_copy(
+                                tile_slice(gm_m, (1, HEAD_DIM), (slot, 0)),
+                                tile_slice(out_r, (1, HEAD_DIM), (r, 0)),
+                            )
+                elif const_expr(self.has_mirror):
                     m_half = tile_slice(gm_m, (PAIR_M, HEAD_DIM), (pair, 0)).partition(
                         dim=0, part_id=sub
                     )
@@ -802,10 +834,12 @@ class FusedQkvProjNormRopeCache:
         return_v: bool = False,
         has_mirror: bool = True,
         positions_contiguous: bool = True,
+        write_mirror_cache: bool = False,
     ):
         self._return_v = bool(return_v)
         self._has_mirror = bool(has_mirror)
         self._positions_contiguous = bool(positions_contiguous)
+        self._write_mirror_cache = bool(write_mirror_cache)
 
     @host
     def run(
@@ -823,6 +857,8 @@ class FusedQkvProjNormRopeCache:
         gm_mv,
         gm_k_cache,
         gm_v_cache,
+        gm_mirror_gamma,
+        gm_mirror_slot,
         eps: float,
     ):
         m_rows = gm_hidden.shape[0]
@@ -832,7 +868,10 @@ class FusedQkvProjNormRopeCache:
         if block_dim > grid_cap:
             block_dim = grid_cap
         op = FusedQkvProjNormRopeCacheKernel(
-            self._return_v, self._has_mirror, self._positions_contiguous
+            self._return_v,
+            self._has_mirror,
+            self._positions_contiguous,
+            write_mirror_cache=self._write_mirror_cache,
         )
         op[block_dim](
             gm_hidden,
@@ -848,6 +887,8 @@ class FusedQkvProjNormRopeCache:
             gm_mv,
             gm_k_cache,
             gm_v_cache,
+            gm_mirror_gamma,
+            gm_mirror_slot,
             eps,
         )
 
@@ -867,6 +908,8 @@ class FusedQkvProjNormRopeCache:
         gm_mv,
         gm_k_cache,
         gm_v_cache,
+        gm_mirror_gamma,
+        gm_mirror_slot,
         eps: float,
         full_local_rows: int,
         chunk_local_rows: int,
@@ -883,6 +926,7 @@ class FusedQkvProjNormRopeCache:
             self._has_mirror,
             self._positions_contiguous,
             rank_chunk_layout=True,
+            write_mirror_cache=self._write_mirror_cache,
         )
         op[block_dim].rank_chunk(
             gm_hidden,
@@ -898,6 +942,8 @@ class FusedQkvProjNormRopeCache:
             gm_mv,
             gm_k_cache,
             gm_v_cache,
+            gm_mirror_gamma,
+            gm_mirror_slot,
             eps,
             full_local_rows,
             chunk_local_rows,
@@ -911,6 +957,7 @@ def compile_aot(
     max_pos,
     return_v=False,
     positions_contiguous=True,
+    mirror_num_slots=0,
 ):
     """AOT-compile ONE dynamic-M artifact (ProviderCallable).
 
@@ -928,15 +975,17 @@ def compile_aot(
             (per-token gather, arbitrary positions). Both share the identical
             dynamic-M Dim and epilogue math.
 
-    The returned callable takes the same 14 runtime arguments as
-    ``FusedQkvProjNormRopeCache.run`` (gamma as (1, 256)).
-
-    The ``Dim``-shared M slots (hidden/positions/slot/q/k/v and, for
-    mirror layers, mk/mv) are runtime-equality-checked by the framework on
-    every launch.
+    With mirror_num_slots > 0, mk/mv are the consumer caches. Otherwise
+    they are raw outputs and the mirror gamma and slot arguments are unused.
     """
     return _compile_aot(
-        qkv_width, num_slots, max_pos, return_v, positions_contiguous, rank_chunk=False
+        qkv_width,
+        num_slots,
+        max_pos,
+        return_v,
+        positions_contiguous,
+        mirror_num_slots,
+        rank_chunk=False,
     )
 
 
@@ -946,6 +995,7 @@ def compile_aot_rank_chunk(
     max_pos,
     return_v=False,
     positions_contiguous=True,
+    mirror_num_slots=0,
 ):
     """Project P*m packed rows into P*L original-order outputs.
 
@@ -953,25 +1003,41 @@ def compile_aot_rank_chunk(
     rows [start, start + m) from its L-row shard.
     """
     return _compile_aot(
-        qkv_width, num_slots, max_pos, return_v, positions_contiguous, rank_chunk=True
+        qkv_width,
+        num_slots,
+        max_pos,
+        return_v,
+        positions_contiguous,
+        mirror_num_slots,
+        rank_chunk=True,
     )
 
 
 def _compile_aot(
-    qkv_width, num_slots, max_pos, return_v, positions_contiguous, *, rank_chunk
+    qkv_width,
+    num_slots,
+    max_pos,
+    return_v,
+    positions_contiguous,
+    mirror_num_slots,
+    *,
+    rank_chunk,
 ):
     n_units = qkv_width // HEAD_DIM
     if n_units * HEAD_DIM != qkv_width or n_units not in (8, 10):
         raise ValueError(f"qkv_width must be 2048 or 2560, got {qkv_width}")
+    if mirror_num_slots and n_units != NUM_UNITS:
+        raise ValueError("Direct mirror KV writes require a packed source projection")
     op = FusedQkvProjNormRopeCache(
         return_v=return_v,
         has_mirror=(n_units == 10),
         positions_contiguous=positions_contiguous,
+        write_mirror_cache=mirror_num_slots > 0,
     )
     m = Dim("Mfull" if rank_chunk else "M", min=1)
     input_rows = Dim("Mchunk", min=1) if rank_chunk else m
     run = op.run_rank_chunk if rank_chunk else op.run
-    mirror_rows = m if n_units == 10 else 1  # plain stand-ins stay (1, 256)
+    mirror_rows = mirror_num_slots or (m if n_units == 10 else 1)
     bf, f32, i64 = BF16, F32, dtypes.int64
     specs = (
         TensorSpec((input_rows, HIDDEN), bf),
@@ -987,6 +1053,8 @@ def _compile_aot(
         TensorSpec((mirror_rows, HEAD_DIM), bf),
         TensorSpec((num_slots, HEAD_DIM), bf),
         TensorSpec((num_slots, HEAD_DIM), bf),
+        TensorSpec((1, HEAD_DIM), bf),  # consumer K norm
+        TensorSpec((m,), i64),  # consumer slots in original token order
         dtypes.float32,
     )
     run.setOpConfig(

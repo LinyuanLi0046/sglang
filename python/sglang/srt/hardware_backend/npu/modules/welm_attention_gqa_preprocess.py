@@ -30,37 +30,32 @@ QkvResult = Tuple[torch.Tensor, torch.Tensor, torch.Tensor, bool]
 
 @lru_cache(None)
 def _get_welm_fused_qkv_program(
-    device, qkv_width, num_slots, max_pos, positions_contiguous, rank_chunk=False
+    device,
+    is_mx,
+    qkv_width,
+    num_slots,
+    max_pos,
+    mirror_num_slots,
+    positions_contiguous,
+    rank_chunk=False,
 ):
-    from sglang.kernels.welm_kernels_npu.fused_qkv_proj_norm_rope_cache import (
-        compile_aot,
-        compile_aot_rank_chunk,
-    )
+    if is_mx:
+        from sglang.kernels.welm_kernels_npu.fused_qkv_proj_norm_rope_cache_mx import (
+            compile_aot_mx as compile_aot,
+            compile_aot_mx_rank_chunk as compile_aot_rank_chunk,
+        )
+    else:
+        from sglang.kernels.welm_kernels_npu.fused_qkv_proj_norm_rope_cache import (
+            compile_aot,
+            compile_aot_rank_chunk,
+        )
 
     compile_program = compile_aot_rank_chunk if rank_chunk else compile_aot
     return compile_program(
         qkv_width,
         num_slots,
         max_pos,
-        return_v=True,
-        positions_contiguous=positions_contiguous,
-    )
-
-
-@lru_cache(None)
-def _get_welm_fused_qkv_mx_program(
-    device, qkv_width, num_slots, max_pos, positions_contiguous, rank_chunk=False
-):
-    from sglang.kernels.welm_kernels_npu.fused_qkv_proj_norm_rope_cache_mx import (
-        compile_aot_mx,
-        compile_aot_mx_rank_chunk,
-    )
-
-    compile_program = compile_aot_mx_rank_chunk if rank_chunk else compile_aot_mx
-    return compile_program(
-        qkv_width,
-        num_slots,
-        max_pos,
+        mirror_num_slots=mirror_num_slots,
         return_v=True,
         positions_contiguous=positions_contiguous,
     )
@@ -232,6 +227,65 @@ def write_mirror_kv(attention, positions, raw_kv):
         attention, positions, k, backend.forward_metadata.segment_tile_starts
     )
     backend.write_welm_prefill_kv(attention.attn, k, v)
+
+
+def gather_sharded_tail(hidden, residual, tails, dummy=None):
+    # Each tail belongs to one contiguous RS shard. Restore only those rows
+    # on every rank, with a single FP32 sum for gate and residual.
+    parallel = get_parallel()
+    rows = hidden.shape[0]
+    local = tails - parallel.attn_tp_rank * rows
+    safe = local.clamp(0, rows - 1)
+    drop = local != safe
+    if dummy is not None:
+        drop = drop | dummy
+    packed = torch.stack(
+        (hidden.index_select(0, safe).float(), residual.index_select(0, safe).float())
+    )
+    packed.masked_fill_(drop[None, :, None], 0)
+    return parallel.attn_tp_group.all_reduce(packed)
+
+
+def prepare_prefill_tail(
+    attention, hidden, residual, positions, batch, mirror_kv, *, plan, sharded, graph
+):
+    """Finish full-row work, then hand the tail to graph two or continue eagerly."""
+    rows = positions.shape[0]
+    q = None
+    if attention.mirror_source is None:
+        # Cutting at the last ordinary layer still requires full QKV. Keep
+        # the local gate input since split AG packs chunks out of token order.
+        qkv_input = hidden
+        if sharded and (plan is None or not plan.gather_input):
+            qkv_input = attn_tp_gather(hidden, owned=True)[:rows]
+        (q, k, v, written), _ = attention.prepare_qkv(
+            qkv_input, positions, batch, mirror_kv, tail=None, plan=plan
+        )
+        if not written:
+            get_attn_backend().write_welm_prefill_kv(attention.attn, k, v)
+        # Fused QKV returns [T, Hq], standalone RoPE returns [T, Nq, D].
+        q = q.view(rows, -1)
+    elif sharded:
+        hidden = attn_tp_gather(hidden, owned=True)[:rows]
+        residual = attn_tp_gather(residual, owned=True)[:rows]
+        sharded = False
+
+    if graph is not None:
+        graph.finish_prompt(hidden, residual, positions, mirror_kv, q, sharded)
+        return None
+
+    # Keep full positions for consumers whose source produced raw KV.
+    tails = batch.extend_seq_lens.cumsum(0) - 1
+    if sharded:
+        reduced = gather_sharded_tail(hidden, residual, tails)
+        hidden = reduced[0].to(hidden.dtype)
+        residual = reduced[1].to(residual.dtype)
+    else:
+        hidden = hidden[tails]
+        residual = residual[tails]
+    if q is not None:
+        q = q.index_select(0, tails)
+    return hidden, residual, tails, q
 
 
 def _forward_fallback_npu(
@@ -439,9 +493,26 @@ def _forward_mirror_decode_npu(
     return q, k, v, True
 
 
-def _run_fused_qkv(
-    attention, positions, hidden, mirror_kv, buffers, positions_contiguous, plan=None
-):
+def _mirror_write_target(source, batch, rows):
+    if not batch.welm_row_metadata.can_trim or source.mirror_kv_target is None:
+        return None
+    # Full and SWA consumers can have different slots and cache capacities.
+    layer, norm = source.mirror_kv_target
+    buffers = get_attn_backend().get_fused_kv_write_buffers(layer, batch)
+    if buffers is None:
+        return None
+    k, v, slots = buffers
+    if slots.shape != (rows,) or k.dtype != torch.bfloat16:
+        return None
+    return (
+        k.view(-1, source.head_dim),
+        v.view(-1, source.head_dim),
+        norm.weight.data.view(1, source.head_dim),
+        slots.to(torch.int64),
+    )
+
+
+def _run_fused_qkv(attention, positions, hidden, batch, mirror_kv, buffers, plan=None):
     """Share the full-size outputs and KV addresses across all input layouts."""
     num_tokens = positions.shape[0]
     k_cache, v_cache, slots = buffers
@@ -454,26 +525,34 @@ def _run_fused_qkv(
             attention.qkv_proj.weight.data.transpose(0, 1).view(torch.int8),
             attention.qkv_proj.weight_scale_inv.data.transpose(0, 1).view(torch.int8),
         )
-        get_program = _get_welm_fused_qkv_mx_program
     else:
         has_mirror = attention.mirror_consumer is not None
         weight = attention.qkv_proj_weight if has_mirror else attention.qkv_proj.weight
         weights = (weight.data,)
-        get_program = _get_welm_fused_qkv_program
 
+    # TP4 decode shares the dynamic program but still consumes raw K/V.
+    target = None
+    positions_contiguous = False
+    if batch.forward_mode in (ForwardMode.EXTEND, ForwardMode.MIXED):
+        if has_mirror:
+            target = _mirror_write_target(attention, batch, num_tokens)
+        if plan is None or plan.rows == get_attn_backend().forward_metadata.real_tokens:
+            positions_contiguous = _contiguous_positions(attention, batch, num_tokens)
     cos_sin_cache = attention.rotary_emb.cos_sin_cache
     program_args = (
         hidden.device,
+        attention.is_mx,
         weights[0].shape[0],
         k_cache.shape[0],
         cos_sin_cache.shape[0],
+        target[0].shape[0] if target is not None else 0,
     )
     slices = plan.ag_slices if plan is not None else ()
     if slices:
         # A partial last tile must not bulk-load RoPE past its rank's end.
         # Resolve both AOT variants before any collective is in flight.
         programs = [
-            get_program(
+            _get_welm_fused_qkv_program(
                 *program_args,
                 positions_contiguous and (end - start) % 256 == 0,
                 rank_chunk=True,
@@ -481,27 +560,36 @@ def _run_fused_qkv(
             for start, end in slices
         ]
     else:
-        program = get_program(*program_args, positions_contiguous)
+        program = _get_welm_fused_qkv_program(*program_args, positions_contiguous)
 
     q = hidden.new_empty((num_tokens, attention.q_size))
     k = hidden.new_empty((num_tokens, attention.kv_size))
     v = hidden.new_empty((num_tokens, attention.kv_size))
-    mirror_rows = num_tokens if has_mirror else 1
-    raw_k = hidden.new_empty((mirror_rows, attention.kv_size))
-    raw_v = hidden.new_empty((mirror_rows, attention.kv_size))
+    gamma = attention.k_norm.weight.data.view(1, attention.head_dim)
+    slots = slots.to(torch.int64)
+    if target is not None:
+        mirror_k, mirror_v, mirror_gamma, mirror_slots = target
+    else:
+        mirror_rows = num_tokens if has_mirror else 1
+        mirror_k = hidden.new_empty((mirror_rows, attention.kv_size))
+        mirror_v = hidden.new_empty((mirror_rows, attention.kv_size))
+        # The non-writing specializations compile out both extra inputs.
+        mirror_gamma, mirror_slots = gamma, slots
     args = (
         *weights,
-        attention.k_norm.weight.data.view(1, attention.head_dim),
+        gamma,
         positions.to(torch.int64),
         cos_sin_cache,
-        slots.to(torch.int64),
+        slots,
         q,
         k,
         v,
-        raw_k,
-        raw_v,
+        mirror_k,
+        mirror_v,
         k_cache,
         v_cache,
+        mirror_gamma,
+        mirror_slots,
         float(attention.k_norm.eps),
     )
     gate_input = None
@@ -528,7 +616,8 @@ def _run_fused_qkv(
                 *args,
             )
     if has_mirror:
-        mirror_kv[attention.layer_id] = (raw_k, raw_v)
+        # None marks a completed cache write for this pair only.
+        mirror_kv[attention.layer_id] = (mirror_k, mirror_v) if target is None else None
     return (q, k, v, True), gate_input
 
 
@@ -539,7 +628,6 @@ def _forward_dynamic_npu(
     forward_batch,
     mirror_kv,
     tail,
-    positions_contiguous,
 ) -> QkvResult:
     buffers = _get_kv_cache_and_slots(attention, forward_batch)
     if not _dynamic_abi_supported(hidden_states, positions, buffers[2]):
@@ -547,7 +635,7 @@ def _forward_dynamic_npu(
             attention, positions, hidden_states, forward_batch, mirror_kv, tail
         )
     result, _ = _run_fused_qkv(
-        attention, positions, hidden_states, mirror_kv, buffers, positions_contiguous
+        attention, positions, hidden_states, forward_batch, mirror_kv, buffers
     )
     return result
 
@@ -587,7 +675,6 @@ def _forward_decode_npu(
         forward_batch,
         mirror_kv,
         tail,
-        False,
     )
 
 
@@ -657,12 +744,8 @@ def prepare_prefill_qkv_overlap(
         buffers = _get_kv_cache_and_slots(attention, batch)
         # Slots and positions index the complete output, not the local input.
         if _dynamic_abi_supported(hidden, positions, buffers[2], plan.rows):
-            contiguous = (
-                plan.rows == get_attn_backend().forward_metadata.real_tokens
-                and _contiguous_positions(attention, batch, plan.rows)
-            )
             return _run_fused_qkv(
-                attention, positions, hidden, mirror_kv, buffers, contiguous, plan
+                attention, positions, hidden, batch, mirror_kv, buffers, plan
             )
 
     # Choose the fallback before submitting any chunks. ModelSlim accepts
@@ -701,7 +784,6 @@ def _forward_prefill_npu(
         forward_batch,
         mirror_kv,
         tail,
-        _contiguous_positions(attention, forward_batch, hidden_states.shape[0]),
     )
 
 

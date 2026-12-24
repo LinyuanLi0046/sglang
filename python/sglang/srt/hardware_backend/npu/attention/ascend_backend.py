@@ -2741,7 +2741,9 @@ class AscendAttnBackend(AttentionBackend):
 
     def write_welm_prefill_kv(self, layer, k, v):
         kv_layer = self.kv_layers.read(layer.layer_id)
-        self._write_flash_kv(kv_layer, layer, k, v, skip_negative_slots=True)
+        # Only the captured Prompt has -1 slots. Eager keeps its ScatterNd path.
+        padded = self.forward_metadata.schedule_buffers is not None
+        self._write_flash_kv(kv_layer, layer, k, v, skip_negative_slots=padded)
 
     def _forward_flash_attn(
         self,

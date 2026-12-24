@@ -85,7 +85,7 @@ if is_npu():
         forward_gqa_prepare_npu,
         prepare_mirror_query,
         prepare_prefill_qkv_overlap,
-        write_mirror_kv,
+        prepare_prefill_tail,
     )
     from sglang.srt.hardware_backend.npu.modules.welm_prefill_overlap import (
         WelmPrefillOverlap,
@@ -530,22 +530,37 @@ class WelmAttention(nn.Module):
             return [self.qkv_proj.weight, scale]
         return self.qkv_proj.weight
 
-    def forward(
-        self, hidden, positions, batch, mirror_kv, tail, *, prefetch=False, plan=None
-    ):
-        gate_input = None
-        if mirror_kv is None:
-            # Graph two reads the consumer KV written by graph one.
-            q = prepare_mirror_query(self, positions, hidden)
-            k = v = None
-            kv_cache_written = True
-        elif plan is not None and plan.gather_input:
-            (q, k, v, kv_cache_written), gate_input = prepare_prefill_qkv_overlap(
+    def prepare_qkv(self, hidden, positions, batch, mirror_kv, tail, plan):
+        if plan is not None and plan.gather_input:
+            return prepare_prefill_qkv_overlap(
                 self, positions, hidden, batch, mirror_kv, plan
             )
+        qkv = forward_gqa_prepare_npu(self, positions, hidden, batch, mirror_kv, tail)
+        return qkv, None
+
+    def forward(
+        self,
+        hidden,
+        positions,
+        batch,
+        mirror_kv,
+        tail,
+        *,
+        prefetch=False,
+        plan=None,
+        prepared_q=None,
+    ):
+        if prepared_q is not None or mirror_kv is None:
+            # The last ordinary layer and direct-write eager consumers pass Q.
+            # Graph consumers read cached KV and still need to project Q.
+            q = prepared_q
+            if q is None:
+                q = prepare_mirror_query(self, positions, hidden)
+            k = v = gate_input = None
+            kv_cache_written = True
         else:
-            q, k, v, kv_cache_written = forward_gqa_prepare_npu(
-                self, positions, hidden, batch, mirror_kv, tail
+            (q, k, v, kv_cache_written), gate_input = self.prepare_qkv(
+                hidden, positions, batch, mirror_kv, tail, plan
             )
         # Mirror layers can have B query rows and T KV rows. The ordinary
         # RadixAttention padding wrapper assumes identical leading dimensions.
@@ -1141,6 +1156,18 @@ class WelmModel(nn.Module):
         self.has_mirror_tail = bool(self.pairs) and set(self.pairs.values()) == set(
             range(self.first_mirror, config.num_hidden_layers)
         )
+        # Eager and both prefill graphs use the same first single-query layer.
+        self.first_tail_layer = self.first_mirror
+        if (
+            self.has_mirror_tail
+            and self.first_mirror > 0
+            and quant_config is None
+            and self.embed_tokens.weight.dtype == torch.bfloat16
+            and not parallel.attn_dp_enabled
+            and parallel.attn_tp_size == parallel.moe_ep_size == 4
+            and get_disagg().disaggregation_mode != "decode"
+        ):
+            self.first_tail_layer -= 1
         self.windows = get_welmv4_layerwise_sliding_windows(
             config, context_len=getattr(config, "context_len", None)
         )
@@ -1307,12 +1334,12 @@ class WelmModel(nn.Module):
             megamoe_rows = self.welm_megamoe.prefill_rows(forward_batch, prefill_graph)
 
         if mirror_phase:
-            # The prompt already normalized and gathered the first consumer input.
-            hidden, residual, positions = prefill_graph.mirror_inputs(
+            # Prompt already ran prepare_attention for the first layer here.
+            hidden, residual, positions, tail_q = prefill_graph.mirror_inputs(
                 forward_batch.batch_size
             )
             mirror_kv = None
-            layers = self.layers[self.first_mirror :]
+            layers = self.layers[self.first_tail_layer :]
         else:
             oe_ids = (
                 prefill_graph.oe_view(ids.numel())
@@ -1321,6 +1348,7 @@ class WelmModel(nn.Module):
             )
             hidden = self.embed(ids, forward_batch, input_embeds, oe_ids)
             residual = None
+            tail_q = None
             mirror_kv = {}
             layers = self.layers
         tp = parallel.attn_tp_size
@@ -1344,40 +1372,50 @@ class WelmModel(nn.Module):
                 overlap_buffers = {}
         previous_sharded = False
         tail = None
+        tail_positions = None
         for layer in layers:
-            mirror = layer.layer_id >= self.first_mirror
+            # The resumed ordinary layer uses Mirror rows and transport, but
+            # keeps its own attention weights, KV cache and window.
+            mirror = mirror_phase or layer.layer_id >= self.first_mirror
+            resume = mirror_phase and layer.layer_id == self.first_tail_layer
+            prepared_q = tail_q if resume else None
             prefetch = (
                 self.enable_weight_prefetch and rows > 0 and (not group_extend or mirror)
                 and (prefill_graph is None or mirror_phase)
             )
-            if prefetch:
+            prefetch_qkv = prefetch and prepared_q is None
+            if prefetch_qkv:
                 prepare_weight_cache(hidden, layer.self_attn.get_qkv_prefetch_weights())
-            if not (mirror_phase and layer.layer_id == self.first_mirror):
+            if not resume:
                 hidden, residual = layer.prepare_attention(hidden, residual)
             plan = None
             if overlap_buffers is not None and not mirror:
                 plan = self.prefill_overlap.plan(
                     layer.self_attn, hidden, rows, previous_sharded, overlap_buffers
                 )
-            if previous_sharded and rows and (plan is None or not plan.gather_input):
-                hidden = attn_tp_gather(hidden, owned=True)[:rows]
-            if row_metadata.can_trim and layer.layer_id == self.first_mirror:
-                if previous_sharded:
-                    residual = attn_tp_gather(residual, owned=True)[:rows]
-                    previous_sharded = False
+            if row_metadata.can_trim and layer.layer_id == self.first_tail_layer:
+                tail_inputs = prepare_prefill_tail(
+                    layer.self_attn,
+                    hidden,
+                    residual,
+                    positions,
+                    forward_batch,
+                    mirror_kv,
+                    plan=plan,
+                    sharded=previous_sharded,
+                    graph=prefill_graph,
+                )
                 if prefill_graph is not None:
-                    for source, consumer in self.pairs.items():
-                        write_mirror_kv(
-                            self.layers[consumer].self_attn,
-                            positions,
-                            mirror_kv.pop(source),
-                        )
-                    prefill_graph.finish_prompt(hidden, residual, positions)
                     return None
-                tail = forward_batch.extend_seq_lens.cumsum(0) - 1
-                hidden = hidden[tail]
-                residual = residual[tail]
+                hidden, residual, tail, prepared_q = tail_inputs
                 rows = tail.numel()
+                # Eager continues here with replicated rows, just like graph two.
+                previous_sharded = False
+                mirror = True
+                plan = None
+                prefetch = self.enable_weight_prefetch
+            elif previous_sharded and rows and (plan is None or not plan.gather_input):
+                hidden = attn_tp_gather(hidden, owned=True)[:rows]
             geometry = (
                 row_metadata.mirror
                 if group_extend and mirror
@@ -1393,8 +1431,20 @@ class WelmModel(nn.Module):
             # any cross-rank MoE communication.
             cross_dp = parallel.attn_dp_size > 1 and not self.ep
             sharded = tp > 1 and (self.ep and mode != "allreduce" or cross_dp)
-            if prefetch:
+            if prefetch_qkv:
                 wait_cmo_stream()
+            # Eager consumers with raw KV still need the full positions for K.
+            if (
+                tail is not None
+                and rows
+                and layer.self_attn.mirror_source is not None
+                and mirror_kv[layer.self_attn.mirror_source] is None
+            ):
+                if tail_positions is None:
+                    tail_positions = positions.index_select(0, tail)
+                prepared_q = prepare_mirror_query(
+                    layer.self_attn, tail_positions, hidden
+                )
             partial = (
                 layer.self_attn(
                     hidden,
@@ -1404,6 +1454,7 @@ class WelmModel(nn.Module):
                     tail,
                     prefetch=prefetch,
                     plan=plan,
+                    prepared_q=prepared_q,
                 )
                 if rows
                 else hidden
@@ -1654,6 +1705,16 @@ class WeLMV4MoeForCausalLM(nn.Module):
             source, consumer = (
                 self.model.layers[s].self_attn,
                 self.model.layers[t].self_attn,
+            )
+            # Share the consumer modules without registering them under the source.
+            source.mirror_kv_target = (
+                (consumer.attn, consumer.k_norm)
+                if consumer.rotary_emb is source.rotary_emb
+                and source.k_norm is not None
+                and consumer.k_norm is not None
+                and consumer.k_norm.eps == source.k_norm.eps
+                and consumer.k_norm.weight.dtype == torch.bfloat16
+                else None
             )
             left, right = source.qkv_proj, consumer.qkv_proj
             if source.is_mx != consumer.is_mx:

@@ -9,6 +9,10 @@ from sglang.kernels.welm_kernels_npu.prefill_metadata import (
 )
 from sglang.kernels.welm_kernels_npu.welm_rope import welm_rope_tiles_from_lengths
 from sglang.srt.environ import envs
+from sglang.srt.hardware_backend.npu.modules.welm_attention_gqa_preprocess import (
+    gather_sharded_tail,
+    write_mirror_kv,
+)
 from sglang.srt.layers.attention.base_attn_backend import SharedReadEnds
 from sglang.srt.model_executor.forward_batch_info import build_welm_layer_row_metadata
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
@@ -65,7 +69,7 @@ class WelmPrefillGraphAdapter:
                 else None
             )
         # The first Prompt warmup establishes the actual norm/residual dtypes.
-        self.hidden = self.residual = None
+        self.hidden = self.residual = self.tail_q = None
         # The largest Prompt warms up first. Keep its AG receive arenas alive
         # across all smaller captures and isolated from eager forwards.
         self.overlap_buffers = {}
@@ -73,7 +77,7 @@ class WelmPrefillGraphAdapter:
         geometries = {False: set(), True: set()}
         for layer in self.model.layers:
             attn = layer.self_attn.attn
-            mirror = layer.layer_id >= self.model.first_mirror
+            mirror = layer.layer_id >= self.model.first_tail_layer
             geometries[mirror].add(
                 (
                     mirror,
@@ -186,21 +190,42 @@ class WelmPrefillGraphAdapter:
     def oe_view(self, t):
         return None if self.oe_ids is None else self.oe_ids[:, :t]
 
-    def finish_prompt(self, hidden, residual, positions):
+    def finish_prompt(self, hidden, residual, positions, mirror_kv, q, sharded):
+        """Finish any consumer KV not already written by a fused source."""
+        model = self.model
+        for source, consumer in model.pairs.items():
+            raw_kv = mirror_kv.pop(source)
+            if raw_kv is not None:
+                write_mirror_kv(model.layers[consumer].self_attn, positions, raw_kv)
+        self._store_tail_inputs(hidden, residual, positions, q, sharded)
+
+    def _store_tail_inputs(self, hidden, residual, positions, q, sharded):
         if self.hidden is None:
             b = self.buckets[-1]
             self.hidden = hidden.new_empty((b, hidden.shape[-1]))
             self.residual = residual.new_empty((b, residual.shape[-1]))
-        torch.index_select(hidden, 0, self.tails, out=self.hidden)
-        torch.index_select(residual, 0, self.tails, out=self.residual)
-        torch.index_select(positions, 0, self.tails, out=self.positions)
+            if q is not None:
+                self.tail_q = q.new_empty((b, q.shape[-1]))
         dummy = self.mirror_used == 0
-        self.hidden.masked_fill_(dummy[:, None], 0)
-        self.residual.masked_fill_(dummy[:, None], 0)
+        if q is not None:
+            # Q already has global token order and TP-local heads.
+            torch.index_select(q, 0, self.tails, out=self.tail_q)
+            self.tail_q.masked_fill_(dummy[:, None], 0)
+        if sharded:
+            reduced = gather_sharded_tail(hidden, residual, self.tails, dummy)
+            self.hidden.copy_(reduced[0])
+            self.residual.copy_(reduced[1])
+        else:
+            torch.index_select(hidden, 0, self.tails, out=self.hidden)
+            torch.index_select(residual, 0, self.tails, out=self.residual)
+            self.hidden.masked_fill_(dummy[:, None], 0)
+            self.residual.masked_fill_(dummy[:, None], 0)
+        torch.index_select(positions, 0, self.tails, out=self.positions)
         self.positions.masked_fill_(dummy, 0)
 
     def mirror_inputs(self, b):
-        return self.hidden[:b], self.residual[:b], self.positions[:b]
+        q = self.tail_q[:b] if self.tail_q is not None else None
+        return self.hidden[:b], self.residual[:b], self.positions[:b], q
 
     def _view(self, size, mirror):
         s = self.storage

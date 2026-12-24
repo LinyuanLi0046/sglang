@@ -3682,6 +3682,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
     ):
         staging_strategy = None
         last_layer_ready = None
+        last_prefix_ready = None
         if self.enable_trace:
             trace_set_thread_info(
                 f"mooncake transfer worker {worker_index}",
@@ -3734,7 +3735,13 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                         and self.check_status(kv_chunk.room) != KVPoll.Failed
                     ):
                         if kv_chunk.layer_work is None:
-                            kv_chunk.wait_event.synchronize()
+                            # Only WeLM prefixes share a one-shot event. Each
+                            # request still waits for its own page map below.
+                            if progress is None:
+                                kv_chunk.wait_event.synchronize()
+                            elif kv_chunk.wait_event is not last_prefix_ready:
+                                kv_chunk.wait_event.synchronize()
+                                last_prefix_ready = kv_chunk.wait_event
                         else:
                             # Each WeLM group shares one replay-local event. All
                             # page-map copies precede Prompt on the forward stream.

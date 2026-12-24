@@ -520,6 +520,7 @@ class WelmKVStep:
         self.ranges = []
         self.entries = ()
         self.active_groups = {}
+        self.prefix_ready = None
         for req in batch.reqs:
             layout.bind(req, manager)
 

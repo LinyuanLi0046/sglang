@@ -2077,9 +2077,20 @@ class SchedulerDisaggregationPrefillMixin:
         # forward_stream_ctx, so the send's own index copy already follows
         # every earlier forward.)
         if get_schedule().launches_before_result:
-            ev = self.device_module.Event()
-            ev.record(self.forward_stream)
-            req.disagg_kv_sender._next_send_wait_event = ev
+            sender = req.disagg_kv_sender
+            # All local prefixes in this step depend on the same prior forward.
+            step = (
+                get_forward().welm_pd_step
+                if getattr(sender, "layerwise", None) is not None
+                else None
+            )
+            ev = step.prefix_ready if step is not None else None
+            if ev is None:
+                ev = self.device_module.Event()
+                ev.record(self.forward_stream)
+                if step is not None:
+                    step.prefix_ready = ev
+            sender._next_send_wait_event = ev
         self.send_kv(req, end_idx=cached_end)
 
     def send_kv(self, req: Req, end_idx: Optional[int] = None) -> None:

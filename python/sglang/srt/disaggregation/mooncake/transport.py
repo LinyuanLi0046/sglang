@@ -48,9 +48,10 @@ class MooncakeTransport(Transport):
     about 5 s (ADR #44186). The protocol's worker threads supply concurrency.
     """
 
-    def __init__(self, *, engine):
+    def __init__(self, *, engine, strict_registration: bool = False):
         # Shared with HiCache, the encoder and elastic EP: close() never destroys it.
         self._engine = engine
+        self._strict_registration = strict_registration
         # (ptr, length) each key is registered with. Keys sharing a region share
         # one engine registration: double registration fails in the engine.
         self._registrations: Dict[BufferKey, Tuple[int, int]] = {}
@@ -75,7 +76,12 @@ class MooncakeTransport(Transport):
                 != (r.ptr, r.length)
             ]
         )
-        registered_regions = set(self._registrations.values())
+        # Strict PD registration must not publish a key until the engine
+        # accepted it. A failed resume would otherwise skip it on retry.
+        table = self._registrations
+        if self._strict_registration:
+            table = table.copy()
+        registered_regions = set(table.values())
         new_regions = []
         for r in registrations:
             if r.length == 0:
@@ -86,19 +92,28 @@ class MooncakeTransport(Transport):
             if region not in registered_regions:
                 registered_regions.add(region)
                 new_regions.append(region)
-            self._registrations[r.key] = region
+            table[r.key] = region
         if new_regions:
             ptrs, lens = zip(*new_regions)
-            self._engine.batch_register(list(ptrs), list(lens))
+            if self._strict_registration:
+                # A second RDMA session must register its own copy of each region.
+                self._engine.batch_register(list(ptrs), list(lens), strict=True)
+            else:
+                self._engine.batch_register(list(ptrs), list(lens))
+        self._registrations = table
 
     def deregister(self, keys: Sequence[BufferKey]) -> None:
         """Unregister `keys`, preserving regions still held by other keys."""
-        released_regions = {
-            self._registrations.pop(key) for key in keys if key in self._registrations
-        }
-        unused_regions = released_regions - set(self._registrations.values())
+        table = self._registrations
+        if self._strict_registration:
+            table = table.copy()
+        released_regions = {table.pop(key) for key in keys if key in table}
+        unused_regions = released_regions - set(table.values())
         if unused_regions:
-            self._engine.batch_deregister([ptr for ptr, _ in unused_regions])
+            rc = self._engine.batch_deregister([ptr for ptr, _ in unused_regions])
+            if self._strict_registration and rc != 0:
+                raise RuntimeError(f"Mooncake memory deregistration failed (ret={rc})")
+        self._registrations = table
 
     def import_registration(
         self, *, session_id: str, bases: Dict[BufferKey, int]

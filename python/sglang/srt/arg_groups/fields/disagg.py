@@ -103,6 +103,13 @@ class Disagg(msgspec.Struct):
         Optional[str],
         'The InfiniBand devices for disaggregation transfer. Supports a single device (e.g., --disaggregation-ib-device mlx5_0), a shared comma-separated list (e.g., --disaggregation-ib-device mlx5_0,mlx5_1), a per-GPU JSON mapping (e.g., --disaggregation-ib-device \'{"0": "mlx5_0,mlx5_1", "1": "mlx5_2"}\'), or a path to a JSON file containing that mapping. Supported by Mooncake and NIXL UCX. Mapping keys are process-visible GPU IDs (after CUDA_VISIBLE_DEVICES); use HCA names without port suffixes for NIXL UCX. For NIXL UCX, a non-empty UCX_NET_DEVICES takes precedence over this option, including per-GPU mappings. Default is None, which preserves backend device selection.',
     ] = None
+    disaggregation_layerwise_ib_device: A[
+        Optional[str],
+        "Optional separate RDMA devices for WeLM NPU layerwise KV writes. "
+        "Configure on both Mooncake PD roles using the same format as "
+        "--disaggregation-ib-device and a disjoint set of devices. By default "
+        "layerwise writes share the existing engine.",
+    ] = None
     disaggregation_max_top_logprobs_num: A[
         int,
         "Largest top_logprobs_num a PD request can use: the width of the metadata "

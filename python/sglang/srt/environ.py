@@ -1386,6 +1386,8 @@ class Envs:
     SGLANG_NPU_USE_MULTI_STREAM = EnvBool(False)
     # WeLM QKV/router weight prefetch for decode and Mirror layers.
     SGLANG_NPU_WELMV4_WEIGHT_PREFETCH = EnvBool(False)
+    # KV-writing layers per Prompt notification. Zero keeps chunk-level sends.
+    SGLANG_NPU_WELMV4_PD_LAYER_GROUP_SIZE = EnvInt(0)
     # Requires CANN support for sparse (Type 2) BF16 grouped matmul on Ascend 950.
     WELM_NPU_USE_GMM_GROUP_LIST_TYPE_2 = EnvBool(False)
     # WeLM EP prefill, measured in padded rows before attention TP sharding.

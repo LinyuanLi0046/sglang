@@ -232,12 +232,13 @@ class SendRecord:
     page move can tell when the engine is done with one send's rows; and the
     sends held until decode's transfer info is complete."""
 
-    __slots__ = ("queued", "finished", "held")
+    __slots__ = ("queued", "finished", "held", "layerwise")
 
     def __init__(self) -> None:
         self.queued = 0
         self.finished = 0
         self.held: Optional[list] = None
+        self.layerwise = None
 
 
 class CommonKVManager(BaseKVManager):
@@ -1213,6 +1214,10 @@ class CommonKVManager(BaseKVManager):
             # re-create it in request_status and leave a failure record that a
             # request reusing this bootstrap_room would adopt as its own.
             return None
+        record = (self._send_records or {}).get(bootstrap_room)
+        if record is not None and record.layerwise is not None:
+            if not record.layerwise.claim_conclusion():
+                return None
         if status == KVPoll.Success:
             with self.failure_lock:
                 recorded = self.failure_records.get(bootstrap_room)

@@ -717,6 +717,8 @@ class ForwardFlags:
         "attn_inputs": None,
         # Set while PrefillCudaGraphRunner.execute replays a prefill graph.
         "prefill_graph_replay": False,
+        # P-side request plan, scoped outside capture and consumed only on replay.
+        "welm_pd_step": None,
         # Sticky across forwards: every ForwardBatch construction writes it;
         # graph runners force False around capture.
         "is_extend_in_batch": False,

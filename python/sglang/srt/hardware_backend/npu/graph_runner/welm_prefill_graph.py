@@ -1,5 +1,8 @@
 """Two ordered WeLM transformer bodies on the existing NPU breakable graph backend."""
 
+import ctypes
+import logging
+import weakref
 from copy import copy
 from dataclasses import replace
 
@@ -20,7 +23,80 @@ from sglang.srt.model_executor.runner.shape_key import ShapeKey
 from sglang.srt.model_executor.runner_backend_utils.hicache_graph_events import (
     wait_for_layer_loads,
 )
-from sglang.srt.runtime_context import get_schedule
+from sglang.srt.runtime_context import get_forward, get_schedule
+
+logger = logging.getLogger(__name__)
+
+
+def _submitted_stream(stream):
+    # Reading npu_stream flushes torch_npu's host queue and can return a null
+    # handle on submission failure. Never reuse a handle across queued calls.
+    handle = stream.npu_stream
+    if not handle:
+        raise RuntimeError("Failed to submit WeLM KV event stream")
+    return handle
+
+
+class _ExternalEvent:
+    """One Prompt graph record node visible to the notification stream."""
+
+    # Separate CANN flags for creation and recording.
+    ACL_EVENT_SYNC = 0x01
+    ACL_EVENT_RECORD_EXTERNAL = 0x01
+
+    @staticmethod
+    def resolve():
+        try:
+            import acl
+
+            rt = acl.rt
+            if not all(
+                hasattr(rt, name)
+                for name in (
+                    "create_event_ex_with_flag",
+                    "stream_wait_event",
+                    "destroy_event",
+                )
+            ):
+                return None
+            record = ctypes.CDLL("libascendcl.so").aclrtRecordEventWithFlag
+        except (ImportError, AttributeError, OSError):
+            return None
+        record.argtypes = (ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32)
+        record.restype = ctypes.c_int
+        return rt, record
+
+    def __init__(self, api):
+        self.rt, self._record = api
+        self.handle, ret = self.rt.create_event_ex_with_flag(self.ACL_EVENT_SYNC)
+        if ret:
+            raise RuntimeError(f"Creating WeLM KV event failed: ACL error {ret}")
+
+    def record(self):
+        stream = _submitted_stream(torch.npu.current_stream())
+        ret = self._record(self.handle, stream, self.ACL_EVENT_RECORD_EXTERNAL)
+        if ret:
+            raise RuntimeError(f"Recording WeLM KV event failed: ACL error {ret}")
+
+    def wait(self, stream):
+        ret = self.rt.stream_wait_event(_submitted_stream(stream), self.handle)
+        if ret:
+            raise RuntimeError(f"Waiting for WeLM KV event failed: ACL error {ret}")
+
+    @staticmethod
+    def release(device, events):
+        # Only on graph retirement. Even a replay without sends records the
+        # static events, so draining just the notify stream is insufficient.
+        if not events:
+            return
+        with torch.npu.device(device):
+            torch.npu.synchronize()
+            for group_events in events.values():
+                for event in group_events:
+                    ret = event.rt.destroy_event(event.handle)
+                    if ret:
+                        logger.warning("Failed to destroy WeLM KV event: ACL %s", ret)
+            events.clear()
 
 
 def _mirror_buckets(configured, limit):
@@ -90,6 +166,37 @@ class WelmPrefillGraphAdapter:
         self.geometries = {
             phase: sorted(values) for phase, values in geometries.items()
         }
+        self.layer_groups = ()
+        self._capture_events = {}
+        if envs.SGLANG_NPU_WELMV4_PD_LAYER_GROUP_SIZE.get():
+            from sglang.srt.disaggregation.welm_layerwise import layer_group_size
+
+            width = layer_group_size()
+            if width:
+                self._init_layer_groups(width)
+
+    def _init_layer_groups(self, width):
+        self._event_api = _ExternalEvent.resolve()
+        if self._event_api is None or self.runner.backend._debug_eager:
+            logger.warning("WeLM Prompt external events unavailable, using chunk sends")
+            return
+
+        # Keep separate final groups for the ordinary and consumer writes.
+        ordinary = tuple(range(self.model.first_mirror))
+        consumers = tuple(self.model.pairs.values())
+        self.layer_groups = tuple(
+            phase[i : i + width]
+            for phase in (ordinary, consumers)
+            for i in range(0, len(phase), width)
+        )
+        self._notify_stream = torch.npu.Stream()
+        self._kv_events = {}
+        self._event_device = torch.npu.current_device()
+        finalizer = weakref.finalize(
+            self, _ExternalEvent.release, self._event_device, self._kv_events
+        )
+        # CANN owns process-exit cleanup and can shut down before Python.
+        finalizer.atexit = False
 
     @staticmethod
     def _real_bs(batch):
@@ -190,13 +297,23 @@ class WelmPrefillGraphAdapter:
     def oe_view(self, t):
         return None if self.oe_ids is None else self.oe_ids[:, :t]
 
+    def record_kv(self, layer_id):
+        event = self._capture_events.get(layer_id)
+        if event is not None and torch.npu.is_current_stream_capturing():
+            event.record()
+            del self._capture_events[layer_id]
+
     def finish_prompt(self, hidden, residual, positions, mirror_kv, q, sharded):
         """Finish any consumer KV not already written by a fused source."""
         model = self.model
+        if model.first_tail_layer < model.first_mirror:
+            # prepare_prefill_tail wrote this layer without running self_attn.
+            self.record_kv(model.first_tail_layer)
         for source, consumer in model.pairs.items():
             raw_kv = mirror_kv.pop(source)
             if raw_kv is not None:
                 write_mirror_kv(model.layers[consumer].self_attn, positions, raw_kv)
+            self.record_kv(consumer)
         self._store_tail_inputs(hidden, residual, positions, q, sharded)
 
     def _store_tail_inputs(self, hidden, residual, positions, q, sharded):
@@ -260,6 +377,8 @@ class WelmPrefillGraphAdapter:
         )
 
     def capture(self):
+        if self.layer_groups:
+            _ExternalEvent.release(self._event_device, self._kv_events)
         # The backend shares its first tensor output across all keys. Prompt
         # returns None, then the largest Mirror reserves the output buffer.
         for t in reversed(self.runner.capture_num_tokens):
@@ -335,7 +454,17 @@ class WelmPrefillGraphAdapter:
                 fb, size, prefill_graph=self, mirror_phase=mirror
             )
 
+        if self.layer_groups and not mirror:
+            events = self._kv_events[key] = []
+            for group in self.layer_groups:
+                event = _ExternalEvent(self._event_api)
+                events.append(event)
+                self._capture_events[group[-1]] = event
         runner.backend.capture_one(key, run_once, capture_inputs=fb)
+        if self._capture_events:
+            raise RuntimeError(
+                f"WeLM Prompt {key} missed KV records for {list(self._capture_events)}"
+            )
 
     def prepare_replay(self, batch, static_batch) -> SharedReadEnds:
         # Replay bypasses per-layer Python pool accessors. Order a pending
@@ -368,6 +497,10 @@ class WelmPrefillGraphAdapter:
             self.attn._prepare_flash_attn_graph_schedules(
                 self.metadata[key], self.geometries[mirror]
             )
+        if self.layer_groups:
+            step = get_forward().welm_pd_step
+            if step is not None:
+                step.prepare_replay(self.layer_groups, batch)
         # Both replays now consume private page tables, slots and OE IDs.
         if (
             self.attn.welm_shared_read_enabled
@@ -415,5 +548,27 @@ class WelmPrefillGraphAdapter:
         prompt, mirror = self._keys(static_batch.input_ids.numel(), batch)
         backend = self.runner.backend
         backend.replay(prompt, static_batch)
+        if self.layer_groups:
+            step = get_forward().welm_pd_step
+            if step is not None and step.active_groups:
+                self._notify_groups(prompt, step)
         hidden = backend.replay(mirror, static_batch)
         return hidden[:b], True
+
+    def _notify_groups(self, prompt, step):
+        # Submit the Prompt launch before binding ACL waits to this replay.
+        # Only the notify stream waits, so Mirror can launch without a host sync.
+        _submitted_stream(torch.npu.current_stream())
+        events = self._kv_events[prompt]
+        stream = self._notify_stream
+        notifications = []
+        for index in step.active_groups:
+            events[index].wait(stream)
+            ready = torch.npu.Event()
+            ready.record(stream)
+            notifications.append((index, ready))
+        # Flush the final record before another thread can consume it. Workers
+        # only see replay-local events, never the graph's reusable handles.
+        _submitted_stream(stream)
+        for index, ready in notifications:
+            step.publish_once(index, ready)

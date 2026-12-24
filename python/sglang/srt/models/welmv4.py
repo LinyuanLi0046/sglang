@@ -1459,6 +1459,8 @@ class WelmModel(nn.Module):
                 if rows
                 else hidden
             )
+            if prefill_graph is not None and not mirror_phase:
+                prefill_graph.record_kv(layer.layer_id)
             if prefetch:
                 prepare_weight_cache(partial, layer.mlp.router_weight_t)
             shard_rows = geometry.shard_rows

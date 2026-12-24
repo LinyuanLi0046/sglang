@@ -609,5 +609,6 @@ POSITIONAL_FIELD_ORDER = (
     "allowed_local_media_paths",
     "disaggregation_decode_radix_cache_prompt_only",
     "disable_swa_chunk_cap",
+    "disaggregation_layerwise_ib_device",
 )
 # fmt: on

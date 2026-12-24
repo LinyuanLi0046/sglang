@@ -22,8 +22,34 @@ class NPUPagedTokenToKVPoolAllocator(PagedTokenToKVPoolAllocator):
         kvcache: "KVCache",
         need_sort: bool,
     ):
+        self._staged_reads = None
         super().__init__(size, page_size, dtype, device, kvcache, need_sort)
         self.roundup = page_size - 1
+
+    def guard_staged_reads(self, reads):
+        # Network reads can complete out of order, unlike the forward stream
+        # events in the parent allocator. Keep every unresolved dependency.
+        if self._staged_reads is None:
+            self._staged_reads = set()
+        else:
+            self._staged_reads = {r for r in self._staged_reads if not r.safe}
+        self._staged_reads.update(reads)
+
+    def _drain_staged_reads(self):
+        if self._staged_reads:
+            for read in self._staged_reads:
+                read.wait_until_safe()
+            self._staged_reads.clear()
+
+    def merge_and_sort_free(self):
+        if self.staged_pages:
+            self._drain_staged_reads()
+        super().merge_and_sort_free()
+
+    def clear(self):
+        # Reset makes all pages allocatable without a merge.
+        self._drain_staged_reads()
+        super().clear()
 
     def alloc_extend(
         self,

@@ -66,3 +66,6 @@ class KVArgsRegisterInfo:
     # Decode with a radix cache reuses draft KV beyond the sliding window;
     # a decode that does not say otherwise gets every draft page.
     dst_needs_full_draft_kv: bool = True
+    # Optional second session shares the primary KV and SWA addresses.
+    secondary_session_id: Optional[str] = None
+    registration_generation: int = 0

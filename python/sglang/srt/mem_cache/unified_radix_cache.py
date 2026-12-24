@@ -901,7 +901,7 @@ class UnifiedRadixCache(BasePrefixCache):
         same_params=["len(params.key)"],
         same_results=["result.prefix_len"],
     )
-    def insert(self, params: InsertParams) -> InsertResult:
+    def insert(self, params: InsertParams, *, on_reclaim=None) -> InsertResult:
         if self.disable:
             return InsertResult(prefix_len=0)
         # Fail fast on re-entrancy without touching the in-flight walk.
@@ -914,6 +914,8 @@ class UnifiedRadixCache(BasePrefixCache):
         try:
             step = self.tree_core.begin_insert(params)
             while True:
+                if on_reclaim is not None and step.actions:
+                    on_reclaim(params.value, step.actions)
                 self._apply_cache_actions(step.actions)
                 if step.result is not None:
                     # Walk actions flow through the steps; the result is action-free.
@@ -923,7 +925,10 @@ class UnifiedRadixCache(BasePrefixCache):
         finally:
             # Drain still-pending actions so frees reach the allocator on abort.
             try:
-                self._apply_cache_actions(self.tree_core.end_insert())
+                actions = self.tree_core.end_insert()
+                if on_reclaim is not None and actions:
+                    on_reclaim(params.value, actions)
+                self._apply_cache_actions(actions)
             finally:
                 self.insert_session_id = None
             if self.buffer_pipeline is not None:
@@ -1900,7 +1905,13 @@ class UnifiedRadixCache(BasePrefixCache):
             insert_params.allow_missing_mamba = True
         try:
             with self._linker_offload_skip_prefix(req, token_ids):
-                result = self.insert(insert_params)
+                # A sender may already hold a snapshot of the incoming pages.
+                sender = getattr(req, "disagg_kv_sender", None)
+                on_reclaim = getattr(sender, "register_staged_reads", None)
+                if on_reclaim is None:
+                    result = self.insert(insert_params)
+                else:
+                    result = self.insert(insert_params, on_reclaim=on_reclaim)
         finally:
             if reuse_existing_mamba:
                 insert_params.allow_missing_mamba = False

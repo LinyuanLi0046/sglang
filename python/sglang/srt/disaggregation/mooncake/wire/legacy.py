@@ -80,7 +80,7 @@ def encode_register(info: KVArgsRegisterInfo) -> List[bytes]:
     """The decode rank's own registration, as REGISTER frames."""
     staging = info.staging_base_ptr != 0 or info.staging_total_size != 0
     slot_layer_ids = info.staging.slot_layer_ids if info.staging is not None else []
-    return [
+    frames = [
         _LEGACY_REGISTER_ROOM,
         info.endpoint.encode("ascii"),
         _ascii(info.dst_port),
@@ -107,10 +107,28 @@ def encode_register(info: KVArgsRegisterInfo) -> List[bytes]:
         b"" if info.num_draft_entries is None else _ascii(info.num_draft_entries),
         b"1" if info.dst_needs_full_draft_kv else b"0",
     ]
+    if getattr(info, "secondary_session_id", None) is not None:
+        # Version, session, registration generation, shared KV addresses.
+        frames.append(
+            msgspec.msgpack.encode(
+                (1, info.secondary_session_id, info.registration_generation, True)
+            )
+        )
+    return frames
 
 
 def parse_register(msg: List[bytes]) -> KVArgsRegisterInfo:
     """Frames appended after the first release parse as absent from an older peer."""
+    secondary, generation = None, 0
+    if len(msg) > 24 and msg[24]:
+        try:
+            version, secondary, generation, shared = msgspec.msgpack.decode(
+                msg[24], type=tuple[int, str, int, bool]
+            )
+        except msgspec.DecodeError as exc:
+            raise WireError("Invalid Mooncake secondary session") from exc
+        if version != 1 or not shared or not secondary or generation <= 0:
+            raise WireError("Unsupported Mooncake secondary session")
     staging_base_ptr = (
         struct.unpack("Q", msg[15])[0] if len(msg) > 15 and len(msg[15]) == 8 else 0
     )
@@ -154,6 +172,8 @@ def parse_register(msg: List[bytes]) -> KVArgsRegisterInfo:
         num_draft_entries=_int_or(msg, 22, None),
         dst_needs_full_draft_kv=len(msg) <= 23 or msg[23] != b"0",
         staging=staging,
+        secondary_session_id=secondary,
+        registration_generation=generation,
     )
 
 

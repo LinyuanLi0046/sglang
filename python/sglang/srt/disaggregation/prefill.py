@@ -118,6 +118,7 @@ from sglang.srt.observability.scheduler_stage_metrics import (
 from sglang.srt.runtime_context import (
     get_device,
     get_disagg,
+    get_forward,
     get_memory,
     get_parallel,
     get_schedule,
@@ -374,6 +375,26 @@ class PrefillBootstrapQueue:
                     "supported by Mooncake."
                 )
         self.kv_manager = self._init_kv_manager()
+        self.welm_layout = None
+        if _is_npu and envs.SGLANG_NPU_WELMV4_PD_LAYER_GROUP_SIZE.get():
+            from sglang.srt.disaggregation.welm_layerwise import (
+                WelmLayout,
+                layer_group_size,
+            )
+
+            if layer_group_size():
+                self.welm_layout = WelmLayout.create(self.scheduler, self.kv_manager)
+                self.kv_manager.welm_layout = self.welm_layout
+                if self.welm_layout is None:
+                    logger.warning(
+                        "WeLM layerwise KV needs a compatible Prompt graph and "
+                        "static Full/SWA cache. Using ordinary chunk sends."
+                    )
+                else:
+                    logger.info(
+                        "WeLM Prompt graph configured for %d KV transfer groups",
+                        len(self.welm_layout.groups),
+                    )
         kv_storage_of(
             self.scheduler.req_to_token_pool, self.scheduler.token_to_kv_pool_allocator
         ).set_network_waiter(_send_waiter(self.scheduler))
@@ -849,6 +870,10 @@ class SchedulerDisaggregationPrefillMixin:
         """Release a retiring request's KV send and its metadata buffer.
         ``abort_sender`` aborts a live sender and clears its room; a failed one
         already concluded through ``failure_exception``."""
+        progress = getattr(req.disagg_kv_sender, "layerwise", None)
+        if progress is not None:
+            # Do not let best-effort notification cleanup swallow a DMA failure.
+            progress.drain()
         if abort_sender and req.disagg_kv_sender is not None:
             try:
                 req.disagg_kv_sender.abort()
@@ -1024,7 +1049,7 @@ class SchedulerDisaggregationPrefillMixin:
             if batch:
                 if self.enable_staging:
                     self.maybe_prefetch_staging_for_batch(batch)
-                result = self.run_batch(batch)
+                result = self._run_pd_prefill_batch(batch)
                 self.process_batch_result(batch, result)
             else:
                 self._sched_idled = True
@@ -1188,7 +1213,7 @@ class SchedulerDisaggregationPrefillMixin:
                 if batch:
                     if self.enable_staging:
                         self.maybe_prefetch_staging_for_batch(batch)
-                    batch_result = self.run_batch(batch)
+                    batch_result = self._run_pd_prefill_batch(batch)
                     if self._war_barrier_is_coarse():
                         # Defer a whole-forward barrier past result processing: it and
                         # the transfer queue mutate no request in this forward (a
@@ -1739,6 +1764,9 @@ class SchedulerDisaggregationPrefillMixin:
         # only logged, since a rank that succeeded locally has none.
         already_aborted = isinstance(req.finished_reason, FINISH_ABORT)
         aborted = already_aborted or requested_abort
+        progress = getattr(req.disagg_kv_sender, "layerwise", None)
+        if progress is not None:
+            progress.drain()
         exc: Optional[KVTransferError] = None
         try:
             req.disagg_kv_sender.failure_exception()
@@ -1993,6 +2021,22 @@ class SchedulerDisaggregationPrefillMixin:
             last_batch.filter_batch(reqs_to_exclude=list(reqs_to_exclude))
             if last_batch.batch_size() < last_bs:
                 running_batch.batch_is_full = False
+
+    def _run_pd_prefill_batch(self: Scheduler, batch: ScheduleBatch):
+        queue = self.disagg_prefill_bootstrap_queue
+        if queue.welm_layout is None or not batch.reqs:
+            return self.run_batch(batch)
+        from sglang.srt.disaggregation.welm_layerwise import WelmKVStep
+
+        step = WelmKVStep(queue.welm_layout, queue.kv_manager, batch)
+        with get_forward().scoped(welm_pd_step=step):
+            try:
+                result = self.run_batch(batch)
+                step.seal_launch()
+                return result
+            except BaseException:
+                step.cancel(batch)
+                raise
 
     def maybe_send_cached_prefix(
         self: Scheduler, req: Req, allow_send: bool = True
@@ -2305,12 +2349,19 @@ class SchedulerDisaggregationPrefillMixin:
                         prefix_len=req.disagg_decode_prefix_len,
                     )
                 )
-            state_indices = state_indices_per_entry(
-                self.disagg_prefill_bootstrap_queue.kv_manager.kv_args,
-                state_types,
-                payloads,
-                _swa_payload,
-            )
+            # Layerwise WeLM has exactly one state entry. The terminal chunk
+            # still carries metadata but must not submit that window again.
+            progress = getattr(sender, "layerwise", None)
+            if progress is not None and progress.sent_swa:
+                state_indices = []
+                state_types = ()
+            else:
+                state_indices = state_indices_per_entry(
+                    self.disagg_prefill_bootstrap_queue.kv_manager.kv_args,
+                    state_types,
+                    payloads,
+                    _swa_payload,
+                )
             # State rides the last segment's send, whose indices_event is
             # recorded behind these copies on the same stream. The host
             # arrays fill only then, so the page-move ledger takes the device

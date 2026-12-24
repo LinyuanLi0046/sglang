@@ -170,7 +170,9 @@ class MooncakeTransferEngine(KVTransferEngine):
                 f"Mooncake memory deregistration failed (ret={ret_value})"
             )
 
-    def batch_register(self, ptrs: List[int], lengths: List[int]) -> None:
+    def batch_register(
+        self, ptrs: List[int], lengths: List[int], *, strict: bool = False
+    ) -> None:
         """Batch register multiple memory regions."""
         if not hasattr(self.engine, "batch_register_memory"):
             raise RuntimeError(
@@ -189,7 +191,7 @@ class MooncakeTransferEngine(KVTransferEngine):
         except Exception as exc:
             raise RuntimeError(f"Mooncake failed to register {what}") from exc
 
-        if ret_value == _ERR_ADDRESS_OVERLAPPED:
+        if ret_value == _ERR_ADDRESS_OVERLAPPED and not strict:
             # A resume after a failed deregister re-registers live regions; not fatal.
             logger.error(
                 f"Mooncake reports {what} already registered (ret={ret_value})"

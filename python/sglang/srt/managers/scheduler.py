@@ -45,6 +45,7 @@ from sglang.srt.runtime_context import (
     get_device,
     get_disagg,
     get_exec,
+    get_forward,
     get_lora,
     get_memory,
     get_mm,
@@ -5983,6 +5984,9 @@ class Scheduler(
             load_pending = batch.hicache_consumer_index >= 0 or batch.pp_linker_load
             for req in batch.reqs:
                 self.maybe_send_cached_prefix(req, allow_send=not load_pending)
+            step = get_forward().welm_pd_step
+            if step is not None:
+                step.collect_candidates(batch, load_pending)
 
         # Run forward
         if self.is_generation:

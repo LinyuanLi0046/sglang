@@ -124,6 +124,7 @@ if is_npu():
         _get_float8_e8m0fnu_dtype,
     )
     from sglang.srt.hardware_backend.npu.utils import (
+        prepare_shared_expert_stream,
         process_shared_expert,
         wait_share_stream,
     )
@@ -966,11 +967,15 @@ def sigmoid_routing_function(
 class _WelmSharedExpertOverlap:
     """Stage a replicated shared expert around one local EP call."""
 
-    def __init__(self, moe, hidden_states, full_moe):
+    def __init__(self, moe, hidden_states, full_moe, *, regional_local_ep):
         self.moe = moe
         self.hidden_states = hidden_states
         self.full_moe = full_moe
-        if full_moe is None:
+        if regional_local_ep:
+            # Fork after the router, but submit gate/up only after InitRouting.
+            # All three shared stages use this one wait.
+            self.stream = prepare_shared_expert_stream()
+        elif full_moe is None:
             self.intermediate, _ = process_shared_expert(
                 hidden_states, moe.shared_expert.gate_up_proj
             )
@@ -980,6 +985,26 @@ class _WelmSharedExpertOverlap:
                 hidden_states, full_moe["shared_gate_up"]
             )
             self.activate = full_moe["shared_act"]
+
+    def run_regional_local_ep(self, topk_output):
+        experts = self.moe.experts
+        experts.set_overlap_args(None, {"welm_shared": self})
+        try:
+            routed = experts.forward_local_ep_partial(self.hidden_states, topk_output)
+        finally:
+            experts.clear_overlap_args()
+        # The local dispatcher has submitted unpermute. Join only after EP AR.
+        with torch.get_device_module().stream(self.stream):
+            shared = self._down_proj(self.intermediate)
+        return routed, shared
+
+    def run_regional_ffn(self, ffn, x, *args):
+        with torch.get_device_module().stream(self.stream):
+            gate_up = self.full_moe["shared_gate_up"](self.hidden_states)
+        x = ffn(x, *args, stage="gate_up")
+        with torch.get_device_module().stream(self.stream):
+            self.intermediate = self.full_moe["shared_act"](gate_up)
+        return ffn(x, *args, stage="act_down")
 
     def run_activation(self):
         self.intermediate = process_shared_expert(self.intermediate, self.activate)
@@ -1659,13 +1684,14 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
                         hidden_states, self.gate.weight
                     )
                 if enable_npu_decode_like_dual_stream:
-                    # Keep gate/up after the router. Only local EP Decode and
-                    # Mirror release the remaining stages around the routed FFN.
                     if use_welm_local_ep_moe and (
                         not is_prefill_batch or is_kv_mirror_prefill
                     ):
                         staged_shared = _WelmSharedExpertOverlap(
-                            self, hidden_states, full_moe
+                            self,
+                            hidden_states,
+                            full_moe,
+                            regional_local_ep=regional_local_ep,
                         )
                     else:
                         shared_output = process_shared_expert(
@@ -1808,11 +1834,16 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
                         "WeLMv4 local EP MoE requires a FULL replicated token "
                         "layout, but use_reduce_scatter is enabled."
                     )
-                experts_output = self.experts.forward_local_ep_partial(
-                    hidden_states, topk_output, shared_overlap=staged_shared
-                )
-                if staged_shared is not None:
-                    shared_output = staged_shared.output
+                if regional_local_ep and staged_shared is not None:
+                    experts_output, shared_output = staged_shared.run_regional_local_ep(
+                        topk_output
+                    )
+                else:
+                    experts_output = self.experts.forward_local_ep_partial(
+                        hidden_states, topk_output, shared_overlap=staged_shared
+                    )
+                    if staged_shared is not None:
+                        shared_output = staged_shared.output
             else:
                 experts_output = self.experts(hidden_states, topk_output)
             if (

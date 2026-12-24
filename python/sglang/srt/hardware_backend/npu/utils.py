@@ -346,12 +346,17 @@ def wait_routed_stream():
         cur_stream.wait_stream(stream)
 
 
-def process_shared_expert(hidden_states, forward_func):
+def prepare_shared_expert_stream():
     stream = get_share_stream()
     if stream is None:
         stream = torch.get_device_module().Stream()
         set_share_stream(stream)
     stream.wait_stream(torch.get_device_module().current_stream())
+    return stream
+
+
+def process_shared_expert(hidden_states, forward_func):
+    stream = prepare_shared_expert_stream()
     with torch.get_device_module().stream(stream):
         shared_output = forward_func(hidden_states)
     return shared_output

@@ -232,6 +232,11 @@ class AscendRunnerCore(MoeRunnerCore):
         """
         region = self._welm_compile_region
         if region is not None and region.is_active:
+            # Only the host wrapper switches streams. Both compiled stages
+            # stay inside the existing full-MoE scope.
+            meta = running_state.get("meta_overlap_args")
+            if meta is not None and "welm_shared" in meta:
+                region = partial(meta["welm_shared"].run_regional_ffn, region)
             # Unquantized callers pass the layer itself, which may not define
             # the optional quantization or bias attributes.
             hidden_states = region(
@@ -278,8 +283,9 @@ class AscendRunnerCore(MoeRunnerCore):
         w2_scale_bias,
         *,
         use_swiglu_group=False,
+        stage=None,
     ):
-        # Only tensors and the static group-list format cross the FX boundary.
+        # The group-list format and optional FFN stage are static during tracing.
         # Rebuild the lightweight payload here to reuse the existing GMM methods.
         quant_info = AscendQuantInfo(
             w13_weight=w13_weight,
@@ -300,6 +306,7 @@ class AscendRunnerCore(MoeRunnerCore):
             group_list_type,
             quant_info,
             use_swiglu_group=use_swiglu_group,
+            stage=stage,
         )
 
     def _run_experts(
@@ -311,6 +318,7 @@ class AscendRunnerCore(MoeRunnerCore):
         quant_info,
         *,
         use_swiglu_group=False,
+        stage=None,
     ):
         original_dtype = torch.float16 if x.dtype == torch.float16 else torch.bfloat16
 
@@ -328,16 +336,22 @@ class AscendRunnerCore(MoeRunnerCore):
                 group_list_type=group_list_type,
             )
         else:
-            # --- w13 (gate & up) projection ---
-            hidden_states = w13_kernel.apply(
-                quant_info,
-                x,
-                expert_tokens,
-                pertoken_scale=hidden_states_scale,
-                output_dtype=original_dtype,
-                weight_prefix="w13",
-                group_list_type=group_list_type,
-            )
+            # Regional BF16 local EP specializes this callable into two tensor
+            # graphs so the host can submit shared SwiGLU between them.
+            if stage == "act_down":
+                hidden_states = x
+            else:
+                hidden_states = w13_kernel.apply(
+                    quant_info,
+                    x,
+                    expert_tokens,
+                    pertoken_scale=hidden_states_scale,
+                    output_dtype=original_dtype,
+                    weight_prefix="w13",
+                    group_list_type=group_list_type,
+                )
+                if stage == "gate_up":
+                    return hidden_states
 
             # --- Activation ---
             # The DeepEP kernel expects extra dispatch metadata

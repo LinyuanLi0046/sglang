@@ -68,6 +68,7 @@ from sglang.srt.disaggregation.mooncake.buffers import (
     BufferKeys,
     BufferKind,
     MooncakeBufferKey,
+    contiguous_group_units,
     copy_ranges,
     group_units,
 )
@@ -3528,7 +3529,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                     dst = req.dst_kv_indices[chunk.index_slice]
                     if len(src) != len(dst):
                         return None  # Let the existing group validation fail the room.
-                    ranges = group_units(*group_concurrent_contiguous(src, dst))
+                    ranges = contiguous_group_units(src, dst)
                     # WelmLayout validates a single Full stride at registration.
                     ranges *= args.kv_item_lens[0]
                     cache[session, "full"] = ranges
@@ -3547,7 +3548,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                         return None
                     src = np.asarray(src, dtype=np.int32)
                     dst = np.asarray(dst, dtype=np.int32)
-                    units = group_units(*group_concurrent_contiguous(src, dst))
+                    units = contiguous_group_units(src, dst)
                     swa = (units, {})
                     cache[session, "swa"] = swa
                 units, by_stride = swa

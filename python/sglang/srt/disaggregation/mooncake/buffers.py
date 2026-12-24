@@ -102,5 +102,25 @@ def group_units(src_groups, dst_groups) -> npt.NDArray[np.uint64]:
     ).reshape(-1, 3)
 
 
+def contiguous_group_units(src, dst) -> npt.NDArray[np.uint64]:
+    """Build group_units directly from paired page IDs without splitting arrays."""
+    n = src.size
+    if n == 0:
+        return np.empty((0, 3), dtype=np.uint64)
+    if n > 1:
+        breaks = np.flatnonzero((np.diff(src) != 1) | (np.diff(dst) != 1))
+        if breaks.size:
+            bounds = np.empty(breaks.size + 2, dtype=np.intp)
+            bounds[0], bounds[-1] = 0, n
+            np.add(breaks, 1, out=bounds[1:-1])
+            starts = bounds[:-1]
+            units = np.empty((starts.size, 3), dtype=np.uint64)
+            units[:, 0] = src[starts]
+            units[:, 1] = dst[starts]
+            units[:, 2] = np.diff(bounds)
+            return units
+    return np.array(((src[0], dst[0], n),), dtype=np.uint64)
+
+
 # A decode registers a single staging ring.
 PEER_STAGING_KEY = MooncakeBufferKey(BufferKind.STAGING, 0)

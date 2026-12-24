@@ -11,6 +11,9 @@ import torch_npu
 from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
 from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
+from sglang.srt.model_executor.runner_utils.prefill_graph import (
+    is_in_prefill_graph_scope,
+)
 
 if TYPE_CHECKING:
     from sglang.srt.distributed.parallel_state import GroupCoordinator
@@ -225,6 +228,8 @@ def gather_qkv_inputs(plan: PrefillOverlapPlan, hidden):
 def project_and_reduce_scatter(plan: PrefillOverlapPlan, proj, x):
     tp = plan.group.world_size
     if plan.hcom:
+        # Avoid the TP2 PeerOnly path's synchronous D2H during graph capture.
+        comm_mode = "ccu_graph" if tp == 2 and is_in_prefill_graph_scope() else "ccu"
         return torch_npu.npu_mm_reduce_scatter_base(
             x.contiguous(),
             proj.weight.transpose(0, 1),
@@ -233,7 +238,7 @@ def project_and_reduce_scatter(plan: PrefillOverlapPlan, proj, x):
             reduce_op="sum",
             bias=None,
             comm_turn=0,
-            comm_mode="ccu",
+            comm_mode=comm_mode,
         )
 
     # Each RS must see one equal interval per destination rank. Splitting

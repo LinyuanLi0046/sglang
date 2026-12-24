@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from functools import cached_property
 from typing import Dict, List, Sequence, Tuple
 
 import msgspec
@@ -161,29 +162,51 @@ class MooncakeTransport(Transport):
             )
         ]
 
+    @cached_property
+    def _layerwise_write_arrays(self):
+        # WeLM layerwise writes use classic TE. Probe each rail on first use.
+        engine = getattr(self._engine, "engine", None)
+        write = getattr(engine, "batch_transfer_sync_write_arrays", None)
+        return write if callable(write) else None
+
     def prepare_layerwise_write(
         self, remote: MooncakeRemoteBuffers, copies: Sequence[Copy]
-    ) -> list[list[int]]:
+    ) -> np.ndarray | list[list[int]]:
         """Resolve a nonempty group without reading KV or mutating cached ranges."""
-        # Add both uint64 bases together, keeping (src, dst, length) rows
-        # intact until the single concatenation for the whole group.
-        rows = np.concatenate(
-            [
-                c.ranges
-                + np.array(
-                    (self._registrations[c.src][0], remote.bases[c.dst], 0),
-                    dtype=np.uint64,
-                )
-                for c in copies
-            ]
-        )
-        return rows.T.tolist()
+        # Three contiguous vectors: source address, destination address, length.
+        count = sum(len(c.ranges) for c in copies)
+        columns = np.empty((3, count), dtype=np.uint64)
+        bases = np.zeros((3, len(copies)), dtype=np.uint64)
+        first = offset = 0
+        for i, c in enumerate(copies):
+            bases[0, i] = self._registrations[c.src][0]
+            bases[1, i] = remote.bases[c.dst]
+            # Adjacent entries sharing one cached range table use one addition.
+            stop = i + 1
+            if stop < len(copies) and copies[stop].ranges is c.ranges:
+                continue
+            end = offset + (stop - first) * len(c.ranges)
+            # Broadcast by (column, entry, range) directly into the final vectors.
+            out = columns[:, offset:end].reshape(3, stop - first, len(c.ranges))
+            np.add(bases[:, first:stop, None], c.ranges.T[:, None, :], out=out)
+            first, offset = stop, end
+        # Keep legacy list conversion before the worker waits for KV readiness.
+        if self._layerwise_write_arrays is None:
+            return columns.tolist()
+        return columns
 
     def write_prepared(
-        self, remote: MooncakeRemoteBuffers, batch: list[list[int]]
+        self, remote: MooncakeRemoteBuffers, batch: np.ndarray | list[list[int]]
     ) -> int:
         """Return the engine status directly so the worker can poison failed sends."""
         src, dst, lengths = batch
+        write_arrays = self._layerwise_write_arrays
+        if write_arrays is not None:
+            try:
+                return write_arrays(remote.session_id, src, dst, lengths)
+            except Exception:
+                # A failed WRITE may still be in flight. Never retry via lists.
+                return -1
         return self._engine.batch_transfer_sync(
             remote.session_id, src, dst, lengths, TransferIntent.FOREGROUND
         )

@@ -68,8 +68,7 @@ def _entries(indices, count):
 class WelmLayout:
     storage: StaticKVStorage
     allocator: object
-    groups: tuple
-    entries: tuple
+    entries_by_groups: dict
     window: str
     validated_peers: dict = field(default_factory=dict)
 
@@ -114,10 +113,6 @@ class WelmLayout:
         pool = alloc.get_kvcache()
         if pool.dtype != torch.bfloat16 or pool.request_window is not None:
             return None
-        router = pool.layer_router
-        groups = graph.layer_groups
-        if tuple(sorted(i for g in groups for i in g)) != router.layer_ids():
-            raise ValueError("Prompt KV groups must cover every WeLM layer exactly once")
         pools = (pool.full_kv_pool, pool.swa_kv_pool)
         for sub, ptrs in zip(pools, (args.kv_data_ptrs, args.state_data_ptrs[0])):
             if (
@@ -125,6 +120,18 @@ class WelmLayout:
                 or len(ptrs) != 2 * sub.layer_num
             ):
                 raise ValueError("WeLM KV entries do not match the registered NPU pool")
+        # Buckets with the same captured writes share one physical entry map.
+        entries_by_groups = {
+            groups: cls._group_entries(pool, groups)
+            for groups in set(graph.layer_groups.values())
+        }
+        return cls(storage, alloc, entries_by_groups, window_sub_pool_of(alloc))
+
+    @staticmethod
+    def _group_entries(pool, groups):
+        router = pool.layer_router
+        if tuple(sorted(i for g in groups for i in g)) != router.layer_ids():
+            raise ValueError("Prompt KV groups must cover every WeLM layer exactly once")
         entries = []
         for group in groups:
             full, swa = [], []
@@ -133,9 +140,12 @@ class WelmLayout:
                 target = swa if route.sub_pool == IdSpaceKind.SLIDING_WINDOW else full
                 target.append(route.index)
             entries.append(
-                (_entries(full, pools[0].layer_num), _entries(swa, pools[1].layer_num))
+                (
+                    _entries(full, pool.full_kv_pool.layer_num),
+                    _entries(swa, pool.swa_kv_pool.layer_num),
+                )
             )
-        return cls(storage, alloc, groups, tuple(entries), window_sub_pool_of(alloc))
+        return tuple(entries)
 
     @staticmethod
     def _compatible(manager, info):
@@ -465,6 +475,7 @@ class WelmKVStep:
         self.manager = manager
         self.candidates = []
         self.ranges = []
+        self.entries = ()
         self.active_groups = {}
         for req in batch.reqs:
             layout.bind(req, manager)
@@ -500,11 +511,14 @@ class WelmKVStep:
                 self.candidates.append((row, req, start, stop, last))
 
     def prepare_replay(self, groups, batch):
-        if not self.candidates or groups != self.layout.groups:
+        if not self.candidates:
             return
         if self.ranges:
             raise RuntimeError("Cannot replay an already reserved WeLM forward")
         layout = self.layout
+        self.entries = layout.entries_by_groups.get(groups, ())
+        if not self.entries:
+            return  # An unseen recapture must not advance the ordinary cursor.
         size = layout.allocator.page_size
         storage = layout.storage
         for row, req, start, stop, last in self.candidates:
@@ -558,14 +572,14 @@ class WelmKVStep:
                 swa_pages,
             )
             self.ranges.append(segment)
-            for group_id, (full_entries, swa_entries) in enumerate(layout.entries):
+            for group_id, (full_entries, swa_entries) in enumerate(self.entries):
                 if (full_entries and segment.full_pages) or (swa_entries and swa_pages):
                     self.active_groups.setdefault(group_id, []).append(segment)
         # Different requests may activate disjoint subsets of the static plan.
         self.active_groups = dict(sorted(self.active_groups.items()))
 
     def publish_once(self, group_id, ready):
-        full, swa = self.layout.entries[group_id]
+        full, swa = self.entries[group_id]
         for segment in self.active_groups.pop(group_id):
             sender = segment.sender
             use_full = bool(full and segment.full_pages)

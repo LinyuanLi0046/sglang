@@ -166,7 +166,8 @@ class WelmPrefillGraphAdapter:
         self.geometries = {
             phase: sorted(values) for phase, values in geometries.items()
         }
-        self.layer_groups = ()
+        self.layer_groups = {}
+        self._kv_group_width = 0
         self._capture_events = {}
         if envs.SGLANG_NPU_WELMV4_PD_LAYER_GROUP_SIZE.get():
             from sglang.srt.disaggregation.welm_layerwise import layer_group_size
@@ -181,13 +182,12 @@ class WelmPrefillGraphAdapter:
             logger.warning("WeLM Prompt external events unavailable, using chunk sends")
             return
 
-        # Keep separate final groups for the ordinary and consumer writes.
+        # Ordinary event boundaries stay fixed even when a source also writes
+        # its consumer. The actual direct writes can differ by Prompt bucket.
+        self._kv_group_width = width
         ordinary = tuple(range(self.model.first_mirror))
-        consumers = tuple(self.model.pairs.values())
-        self.layer_groups = tuple(
-            phase[i : i + width]
-            for phase in (ordinary, consumers)
-            for i in range(0, len(phase), width)
+        self._ordinary_groups = tuple(
+            ordinary[i : i + width] for i in range(0, len(ordinary), width)
         )
         self._notify_stream = torch.npu.Stream()
         self._kv_events = {}
@@ -303,9 +303,30 @@ class WelmPrefillGraphAdapter:
             event.record()
             del self._capture_events[layer_id]
 
+    def _group_mirror_kv(self, mirror_kv):
+        # A None entry means the fused source already wrote the consumer's
+        # own KV slots. Its ordinary group event therefore covers both layers.
+        width = self._kv_group_width
+        groups = [list(group) for group in self._ordinary_groups]
+        pending = []
+        for source, consumer in self.model.pairs.items():
+            if mirror_kv[source] is None:
+                groups[source // width].append(consumer)
+            else:
+                pending.append(consumer)
+
+        events = self._kv_events[self._capture_key]
+        for i in range(0, len(pending), width):
+            group = pending[i : i + width]
+            self._capture_events[group[-1]] = events[len(groups)]
+            groups.append(group)
+        self.layer_groups[self._capture_key] = tuple(map(tuple, groups))
+
     def finish_prompt(self, hidden, residual, positions, mirror_kv, q, sharded):
         """Finish any consumer KV not already written by a fused source."""
         model = self.model
+        if self._kv_group_width and torch.npu.is_current_stream_capturing():
+            self._group_mirror_kv(mirror_kv)
         if model.first_tail_layer < model.first_mirror:
             # prepare_prefill_tail wrote this layer without running self_attn.
             self.record_kv(model.first_tail_layer)
@@ -313,7 +334,7 @@ class WelmPrefillGraphAdapter:
             raw_kv = mirror_kv.pop(source)
             if raw_kv is not None:
                 write_mirror_kv(model.layers[consumer].self_attn, positions, raw_kv)
-            self.record_kv(consumer)
+                self.record_kv(consumer)
         self._store_tail_inputs(hidden, residual, positions, q, sharded)
 
     def _store_tail_inputs(self, hidden, residual, positions, q, sharded):
@@ -377,8 +398,9 @@ class WelmPrefillGraphAdapter:
         )
 
     def capture(self):
-        if self.layer_groups:
+        if self._kv_group_width:
             _ExternalEvent.release(self._event_device, self._kv_events)
+            self.layer_groups.clear()
         # The backend shares its first tensor output across all keys. Prompt
         # returns None, then the largest Mirror reserves the output buffer.
         for t in reversed(self.runner.capture_num_tokens):
@@ -454,13 +476,20 @@ class WelmPrefillGraphAdapter:
                 fb, size, prefill_graph=self, mirror_phase=mirror
             )
 
-        if self.layer_groups and not mirror:
+        if self._kv_group_width and not mirror:
+            self._capture_key = key
             events = self._kv_events[key] = []
-            for group in self.layer_groups:
+            for group in self._ordinary_groups:
                 event = _ExternalEvent(self._event_api)
                 events.append(event)
                 self._capture_events[group[-1]] = event
+            # Allocate outside capture for the all-fallback case. Only groups
+            # with actual tail writes record a node or enqueue a notify wait.
+            for _ in range(0, len(self.model.pairs), self._kv_group_width):
+                events.append(_ExternalEvent(self._event_api))
         runner.backend.capture_one(key, run_once, capture_inputs=fb)
+        if self._kv_group_width and not mirror and key not in self.layer_groups:
+            raise RuntimeError(f"WeLM Prompt {key} missed Mirror KV grouping")
         if self._capture_events:
             raise RuntimeError(
                 f"WeLM Prompt {key} missed KV records for {list(self._capture_events)}"
@@ -500,7 +529,7 @@ class WelmPrefillGraphAdapter:
         if self.layer_groups:
             step = get_forward().welm_pd_step
             if step is not None:
-                step.prepare_replay(self.layer_groups, batch)
+                step.prepare_replay(self.layer_groups[prompt_key], batch)
         # Both replays now consume private page tables, slots and OE IDs.
         if (
             self.attn.welm_shared_read_enabled

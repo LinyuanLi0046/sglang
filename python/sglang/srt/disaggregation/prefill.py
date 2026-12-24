@@ -391,9 +391,10 @@ class PrefillBootstrapQueue:
                         "static Full/SWA cache. Using ordinary chunk sends."
                     )
                 else:
+                    counts = {len(g) for g in self.welm_layout.entries_by_groups}
                     logger.info(
-                        "WeLM Prompt graph configured for %d KV transfer groups",
-                        len(self.welm_layout.groups),
+                        "WeLM Prompt graph configured for %s KV transfer groups",
+                        "/".join(map(str, sorted(counts))),
                     )
         kv_storage_of(
             self.scheduler.req_to_token_pool, self.scheduler.token_to_kv_pool_allocator

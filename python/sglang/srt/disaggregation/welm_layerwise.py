@@ -12,6 +12,7 @@ import torch
 from sglang.srt.disaggregation.base import KVPoll
 from sglang.srt.disaggregation.base.conn import StateType
 from sglang.srt.disaggregation.checksum import is_health_check_req
+from sglang.srt.disaggregation.common.utils import TransferKVChunk
 from sglang.srt.environ import envs
 from sglang.srt.mem_cache.base_prefix_cache import window_sub_pool_of
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
@@ -315,6 +316,7 @@ class RoomProgress:
         self.condition = threading.Condition()
         self.pending = {}
         self.pending_final = None
+        self.layer_queue = None
         self.sealed = False
         self.closed = False
         self.unsettled = False
@@ -343,10 +345,12 @@ class RoomProgress:
                 return False
             session = dst.mooncake_session_id
             peer, target = self.peers.get(session, (None, None))
+            destinations = self.manager.transfer_infos.get(self.room, {})
             return (
                 target is dst
                 and self.manager._peers.get(session) is peer
-                and self.manager.transfer_infos.get(self.room, {}).get(session) is dst
+                and len(destinations) == len(self.peers)
+                and destinations.get(session) is dst
             )
 
     def claim_conclusion(self):
@@ -357,7 +361,7 @@ class RoomProgress:
             self.closed = True
             return True
 
-    def _put(self, chunk):
+    def _put(self, chunk, layer_batch=None):
         # Register before put(): a fast worker may finish before put returns.
         # Count both queues, including prefix chunks and the terminal write.
         m = self.manager
@@ -366,26 +370,45 @@ class RoomProgress:
         m._add_staging_outstanding(self.room, 1)
         chunk.staging_counted = True
         try:
-            m._queue_transfer_chunk(chunk)
+            if layer_batch is not None:
+                layer_batch.append(chunk)
+            elif chunk.layer_work is not None:
+                self.layer_queue.put(chunk)
+            else:
+                m._queue_transfer_chunk(chunk)
         except BaseException:
-            del self.pending[id(chunk)]
-            chunk.send_record.queued -= 1
-            m._add_staging_outstanding(self.room, -1)
-            self.condition.notify_all()
+            self._undo_put(chunk)
             raise
 
-    def submit(self, chunk):
+    def _undo_put(self, chunk):
+        m = self.manager
+        del self.pending[id(chunk)]
+        chunk.send_record.queued -= 1
+        if (m._send_records or {}).get(self.room) is chunk.send_record:
+            if not m._add_staging_outstanding(self.room, -1, if_counted=True):
+                m._pop_staging_outstanding(self.room)
+        self.condition.notify_all()
+
+    def cancel_unpublished(self, chunk):
+        # An abort may have arrived between registration and the shared put.
+        with self.condition:
+            self._undo_put(chunk)
+        if (self.manager._send_records or {}).get(self.room) is chunk.send_record:
+            self.manager._maybe_ack_drained_abort(self.room)
+
+    def submit(self, chunk, layer_batch=None):
         with self.condition:
             if not self._current():
                 return
             if self.sealed:
                 raise RuntimeError(f"Send after final WeLM chunk for room {self.room}")
+            chunk.send_record = self.manager._send_records[self.room]
             if chunk.is_last_chunk:
                 self.sealed = True
                 if self.pending:
                     self.pending_final = chunk
                     return
-            self._put(chunk)
+            self._put(chunk, layer_batch)
 
     def finish(self, chunk):
         # Workers never wait for a sibling queue or for scheduler progress.
@@ -541,6 +564,11 @@ class WelmKVStep:
             return  # An unseen recapture must not advance the ordinary cursor.
         size = layout.allocator.page_size
         storage = layout.storage
+        # Build each peer's request list once, before Prompt replay. Ranges
+        # with the same Full/SWA coverage activate the same set of groups.
+        by_peer = (
+            {} if len(self.candidates) > 1 and not self.manager.enable_trace else None
+        )
         for row, req, start, stop, last in self.candidates:
             sender = req.disagg_kv_sender
             progress = sender.layerwise
@@ -593,15 +621,48 @@ class WelmKVStep:
                 {} if progress.batch_whole_pages else None,
             )
             self.ranges.append(segment)
+            if progress.layer_queue is None:
+                progress.layer_queue = self.manager._transfer_queue(
+                    progress.peers, layerwise=True
+                )
+            if (
+                by_peer is not None
+                and progress.batch_whole_pages
+                and len(progress.peers) == 1
+            ):
+                session, (peer, _) = next(iter(progress.peers.items()))
+                key = (session, id(peer), bool(segment.full_pages), bool(swa_pages))
+                if key in by_peer:
+                    by_peer[key].append(segment)
+                    continue
+                segments = by_peer[key] = [segment]
+            else:
+                segments = (segment,)
             for group_id, (full_entries, swa_entries) in enumerate(self.entries):
                 if (full_entries and segment.full_pages) or (swa_entries and swa_pages):
-                    self.active_groups.setdefault(group_id, []).append(segment)
+                    self.active_groups.setdefault(group_id, []).append(segments)
         # Different requests may activate disjoint subsets of the static plan.
         self.active_groups = dict(sorted(self.active_groups.items()))
 
     def publish_once(self, group_id, ready):
+        for segments in self.active_groups.pop(group_id):
+            if len(segments) == 1:
+                self._publish_segments(group_id, ready, segments, None)
+                continue
+            batch = []
+            try:
+                self._publish_segments(group_id, ready, segments, batch)
+                if batch:
+                    queue = batch[0].send_record.layerwise.layer_queue
+                    queue.put(batch if len(batch) > 1 else batch[0])
+            except BaseException:
+                for chunk in batch:
+                    chunk.send_record.layerwise.cancel_unpublished(chunk)
+                raise
+
+    def _publish_segments(self, group_id, ready, segments, batch):
         full, swa = self.entries[group_id]
-        for segment in self.active_groups.pop(group_id):
+        for segment in segments:
             sender = segment.sender
             use_full = bool(full and segment.full_pages)
             use_swa = bool(swa and segment.swa_pages)
@@ -614,18 +675,24 @@ class WelmKVStep:
                 segment.swa_pages if use_swa else (),
                 segment.page_ranges,
             )
-            self.manager.add_transfer_request(
-                sender.bootstrap_room,
-                segment.indices if use_full else segment.indices[:0],
-                idx if use_full else slice(idx.stop, idx.stop),
-                False,
-                aux_index=None,
+            chunk = TransferKVChunk(
+                room=sender.bootstrap_room,
+                prefill_kv_indices=segment.indices if use_full else segment.indices[:0],
+                index_slice=idx if use_full else slice(idx.stop, idx.stop),
+                is_last_chunk=False,
+                prefill_aux_index=None,
                 state_indices=segment.state if use_swa else None,
                 indices_event=segment.indices_event,
                 wait_event=ready,
-                trace_ctx=sender.trace_ctx.copy_for_thread(),
+                trace_ctx=(
+                    sender.trace_ctx.copy_for_thread()
+                    if self.manager.enable_trace
+                    else sender.trace_ctx
+                ),
                 layer_work=work,
             )
+            # Submit against the bound record, never a later user of this room.
+            sender.layerwise.submit(chunk, batch)
 
     def seal_launch(self):
         if self.active_groups:

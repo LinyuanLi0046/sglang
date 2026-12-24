@@ -3506,17 +3506,19 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         if self.enable_deferred_decode_kv_release:
             self.poison_deferred_ack_room(room)
 
-    def _prepare_layerwise_writes(self, chunk: TransferKVChunk, progress):
-        """Build one Full + SWA batch per bound peer using only host page maps."""
+    def _prepare_layerwise_writes(
+        self, chunk: TransferKVChunk, progress, *, copies_only=False
+    ):
+        """Resolve one room, keeping raw descriptors for same-peer batching."""
         work = chunk.layer_work
         cache = work.page_ranges
         # All groups share one D2H event recorded after both page maps. Only
         # this range's worker populates the cache, after that event completes.
-        if not cache and chunk.indices_event is not None:
+        if not cache and not copies_only and chunk.indices_event is not None:
             chunk.indices_event.synchronize()
         chunk.indices_event = None
         args = self.kv_args
-        batches = {}
+        batches = None if copies_only else {}
         for session, (peer, req) in progress.peers.items():
             copies = []
             if work.full_entries:
@@ -3561,12 +3563,114 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                                 ranges=by_stride[stride],
                             )
                         )
+            if copies_only:
+                # Single peer. The batch worker waited for all member page maps.
+                return copies
             if not copies:
                 return None
             transport, remote = self._layerwise_target(peer)
             batch = transport.prepare_layerwise_write(remote, copies)
             batches[session] = (transport, remote, batch)
         return batches
+
+    def _send_layer_batch(self, chunks, last_ready):
+        """One replay, one peer and one WRITE. Retire each room independently."""
+        ready = chunks[0].wait_event
+        session, (peer, _) = next(iter(chunks[0].send_record.layerwise.peers.items()))
+        parts = []
+        failed = {}
+        submitted = False
+        try:
+            # prepare_replay records all page maps in order on one stream.
+            if ready is not last_ready:
+                for chunk in reversed(chunks):
+                    if not chunk.layer_work.page_ranges:
+                        chunk.indices_event.synchronize()
+                        break
+            for chunk in chunks:
+                progress = chunk.send_record.layerwise
+                if not progress.writable():
+                    continue
+                _, dst = progress.peers[session]
+                try:
+                    copies = self._prepare_layerwise_writes(
+                        chunk, progress, copies_only=True
+                    )
+                    if copies is None:
+                        failed[id(chunk)] = "WeLM layer group page count mismatch"
+                    elif copies:
+                        parts.append((chunk, dst, copies))
+                except Exception as exc:
+                    failed[id(chunk)] = str(exc)
+
+            transport, remote = self._layerwise_target(peer)
+            while parts:
+                batch = transport.prepare_layerwise_write(
+                    remote, [c for _, _, copies in parts for c in copies]
+                )
+                if ready is not last_ready:
+                    ready.synchronize()
+                    last_ready = ready
+
+                with self.session_lock:
+                    rejection = self.state_layout_rejections.get(session)
+                    if rejection is not None or session in self.failed_sessions:
+                        probe = self.failed_session_probes.get(session)
+                        if probe is not None:
+                            probe.last_requested = time.monotonic()
+                        raise RuntimeError(
+                            rejection or f"Failed Mooncake session {session}"
+                        )
+                info = self.decode_kv_args_table[session]
+                self.validate_aux_buffers(info.dst_aux_ptrs, info.dst_aux_item_lens)
+                # Rebuild only if a member was cancelled or replaced during
+                # preparation. No failure notification between validation and WRITE.
+                before = len(failed)
+                for chunk, dst, _ in parts:
+                    if not chunk.send_record.layerwise.permits_peer(dst):
+                        failed[id(chunk)] = "WeLM transfer cancelled or peer replaced"
+                if len(failed) != before:
+                    parts = [p for p in parts if id(p[0]) not in failed]
+                    continue
+                submitted = True
+                if transport.write_prepared(remote, batch) != 0:
+                    raise RuntimeError(f"Failed WeLM batch WRITE to {session}")
+                break
+        except Exception as exc:
+            if submitted:
+                # A timed-out WRITE can still touch every submitted room.
+                for chunk, _, _ in parts:
+                    self._poison_unsettled_send(chunk.room)
+                with self.session_lock:
+                    self.session_failures[session] += 1
+                    self.failed_sessions.add(session)
+            affected = (p[0] for p in parts) if submitted else chunks
+            for chunk in affected:
+                failed.setdefault(id(chunk), str(exc))
+        finally:
+            # Release healthy rooms before a failed peer can block on notification.
+            if failed:
+                chunks = sorted(chunks, key=lambda c: id(c) in failed)
+            for chunk in chunks:
+                progress = chunk.send_record.layerwise
+                try:
+                    if failed and id(chunk) in failed and progress.writable():
+                        self.conclude_failure(
+                            bootstrap_room=chunk.room, failure_reason=failed[id(chunk)]
+                        )
+                except Exception:
+                    logger.exception("Failed to notify WeLM room %s", chunk.room)
+                    self.record_failure(chunk.room, failed[id(chunk)])
+                    self.update_status(chunk.room, KVPoll.Failed)
+                try:
+                    progress.finish(chunk)
+                except Exception as exc:
+                    # A failed terminal enqueue/notification must not strand
+                    # the remaining rooms in this batch.
+                    logger.exception("Failed to retire WeLM room %s", chunk.room)
+                    self.record_failure(chunk.room, str(exc))
+                    self.update_status(chunk.room, KVPoll.Failed)
+        return last_ready
 
     def transfer_worker(
         self,
@@ -3585,7 +3689,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             )
 
         while True:
-            kv_chunk: Optional[TransferKVChunk] = None
+            kv_chunk: Optional[Union[TransferKVChunk, List[TransferKVChunk]]] = None
             progress = None
             batches = batch = None
             try:
@@ -3595,6 +3699,11 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 # _stopped alone can never wake a parked worker during a role switch.
                 if kv_chunk is None:
                     break
+                if isinstance(kv_chunk, list):
+                    last_layer_ready = self._send_layer_batch(
+                        kv_chunk, last_layer_ready
+                    )
+                    continue
                 progress = getattr(kv_chunk.send_record, "layerwise", None)
                 if self.enable_trace:
                     kv_chunk.trace_ctx.rebuild_thread_context()
@@ -4159,7 +4268,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                     )
                     continue
                 # NOTE(shangming): Remove this when we make sure the transfer thread is bug-free
-                if kv_chunk is not None:
+                if isinstance(kv_chunk, TransferKVChunk):
                     self.poison_deferred_ack_room(kv_chunk.room)
                     # The worker stops: fail its room so that no page move
                     # waits for a send it will never finish.
@@ -4401,7 +4510,6 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         wait_event: Optional[object] = None,
         indices_event: Optional[object] = None,
         trace_ctx: Optional[Union[TraceReqContext, TraceNullContext]] = None,
-        layer_work=None,
     ):
         assert self.disaggregation_mode == DisaggregationMode.PREFILL
         assert not is_last_chunk or (is_last_chunk and aux_index is not None)
@@ -4429,15 +4537,11 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             trace_ctx=trace_ctx,
             wait_event=wait_event,
             indices_event=indices_event,
-            layer_work=layer_work,
         )
         record = (self._send_records or {}).get(bootstrap_room)
         if record is not None and record.layerwise is not None:
-            kv_chunk.send_record = record
             record.layerwise.submit(kv_chunk)
             return
-        if layer_work is not None:
-            raise RuntimeError("WeLM layer group lost its reserved send record")
         if self._hold_until_transfer_info(kv_chunk):
             return
 
@@ -4457,15 +4561,18 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         # queue, which enables early abort with failed sessions.
         progress = kv_chunk.send_record.layerwise
         dst_infos = progress.peers if progress else self.transfer_infos[kv_chunk.room]
+        self._transfer_queue(dst_infos, kv_chunk.layer_work is not None).put(kv_chunk)
+
+    def _transfer_queue(self, dst_infos, layerwise: bool) -> FastQueue:
         session_port_sum = sum(int(session.rsplit(":", 1)[1]) for session in dst_infos)
         shards = len(self.transfer_queues)
         offset = 0
         if self.secondary_transport is not None:
             shards //= 2
-            if kv_chunk.layer_work is not None:
+            if layerwise:
                 offset = shards
         shard_idx = offset + session_port_sum % shards
-        self.transfer_queues[shard_idx].put(kv_chunk)
+        return self.transfer_queues[shard_idx]
 
     def get_session_id(self):
         return self.transport.session_id

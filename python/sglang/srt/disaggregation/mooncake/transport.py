@@ -161,6 +161,33 @@ class MooncakeTransport(Transport):
             )
         ]
 
+    def prepare_layerwise_write(
+        self, remote: MooncakeRemoteBuffers, copies: Sequence[Copy]
+    ) -> list[list[int]]:
+        """Resolve a nonempty group without reading KV or mutating cached ranges."""
+        # Add both uint64 bases together, keeping (src, dst, length) rows
+        # intact until the single concatenation for the whole group.
+        rows = np.concatenate(
+            [
+                c.ranges
+                + np.array(
+                    (self._registrations[c.src][0], remote.bases[c.dst], 0),
+                    dtype=np.uint64,
+                )
+                for c in copies
+            ]
+        )
+        return rows.T.tolist()
+
+    def write_prepared(
+        self, remote: MooncakeRemoteBuffers, batch: list[list[int]]
+    ) -> int:
+        """Return the engine status directly so the worker can poison failed sends."""
+        src, dst, lengths = batch
+        return self._engine.batch_transfer_sync(
+            remote.session_id, src, dst, lengths, TransferIntent.FOREGROUND
+        )
+
     def status(self, handle: MooncakeHandle) -> Result:
         return handle.result
 

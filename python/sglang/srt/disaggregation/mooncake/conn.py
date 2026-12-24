@@ -1029,6 +1029,13 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             )
         return ret
 
+    def _layerwise_target(self, peer: PeerBuffers):
+        if self.secondary_transport is None:
+            return self.transport, peer.remote
+        if peer.secondary_remote is None:
+            raise RuntimeError("Missing layerwise Mooncake registration")
+        return self.secondary_transport, peer.secondary_remote
+
     def _transfer_copies(
         self, mooncake_session_id: str, copies: List[Copy], *, layerwise: bool = False
     ) -> int:
@@ -1037,10 +1044,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             return 0
         peer = self._peers[mooncake_session_id]
         transport, remote = self.transport, peer.remote
-        if layerwise and self.secondary_transport is not None:
-            transport, remote = self.secondary_transport, peer.secondary_remote
-            if remote is None:
-                raise RuntimeError("Missing layerwise Mooncake registration")
+        if layerwise:
+            transport, remote = self._layerwise_target(peer)
         result = transport.status_all(transport.write_all(remote, copies))
         if result.status is not Status.DONE:
             logger.error(
@@ -3501,6 +3506,68 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         if self.enable_deferred_decode_kv_release:
             self.poison_deferred_ack_room(room)
 
+    def _prepare_layerwise_writes(self, chunk: TransferKVChunk, progress):
+        """Build one Full + SWA batch per bound peer using only host page maps."""
+        work = chunk.layer_work
+        cache = work.page_ranges
+        # All groups share one D2H event recorded after both page maps. Only
+        # this range's worker populates the cache, after that event completes.
+        if not cache and chunk.indices_event is not None:
+            chunk.indices_event.synchronize()
+        chunk.indices_event = None
+        args = self.kv_args
+        batches = {}
+        for session, (peer, req) in progress.peers.items():
+            copies = []
+            if work.full_entries:
+                ranges = cache.get((session, "full"))
+                if ranges is None:
+                    src = np.asarray(chunk.prefill_kv_indices)
+                    dst = req.dst_kv_indices[chunk.index_slice]
+                    if len(src) != len(dst):
+                        return None  # Let the existing group validation fail the room.
+                    ranges = group_units(*group_concurrent_contiguous(src, dst))
+                    # WelmLayout validates a single Full stride at registration.
+                    ranges *= args.kv_item_lens[0]
+                    cache[session, "full"] = ranges
+                copies.extend(
+                    Copy(src=self._local_keys.kv[i], dst=peer.keys.kv[i], ranges=ranges)
+                    for i in work.full_entries
+                )
+            if work.swa_entries:
+                swa = cache.get((session, "swa"))
+                if swa is None:
+                    src = align_window_tails(
+                        args, chunk.state_indices, req.dst_state_indices
+                    )[0]
+                    dst = req.dst_state_indices[0]
+                    if len(src) != len(dst):
+                        return None
+                    src = np.asarray(src, dtype=np.int32)
+                    dst = np.asarray(dst, dtype=np.int32)
+                    units = group_units(*group_concurrent_contiguous(src, dst))
+                    swa = (units, {})
+                    cache[session, "swa"] = swa
+                units, by_stride = swa
+                if len(units):
+                    for i in work.swa_entries:
+                        stride = args.state_item_lens[0][i]
+                        if stride not in by_stride:
+                            by_stride[stride] = units * stride
+                        copies.append(
+                            Copy(
+                                src=self._local_keys.state[0][i],
+                                dst=peer.keys.state[0][i],
+                                ranges=by_stride[stride],
+                            )
+                        )
+            if not copies:
+                return None
+            transport, remote = self._layerwise_target(peer)
+            batch = transport.prepare_layerwise_write(remote, copies)
+            batches[session] = (transport, remote, batch)
+        return batches
+
     def transfer_worker(
         self,
         queue: FastQueue,
@@ -3509,6 +3576,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         worker_index=0,
     ):
         staging_strategy = None
+        last_layer_ready = None
         if self.enable_trace:
             trace_set_thread_info(
                 f"mooncake transfer worker {worker_index}",
@@ -3519,6 +3587,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         while True:
             kv_chunk: Optional[TransferKVChunk] = None
             progress = None
+            batches = batch = None
             try:
                 kv_chunk = queue.get()
                 # teardown() pushes a None sentinel to unblock get() and stop
@@ -3554,12 +3623,29 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                         kv_chunk.room in self.request_status
                         and self.check_status(kv_chunk.room) != KVPoll.Failed
                     ):
-                        kv_chunk.wait_event.synchronize()
+                        if kv_chunk.layer_work is None:
+                            kv_chunk.wait_event.synchronize()
+                        else:
+                            # Each WeLM group shares one replay-local event. All
+                            # page-map copies precede Prompt on the forward stream.
+                            already_ready = kv_chunk.wait_event is last_layer_ready
+                            if already_ready:
+                                kv_chunk.indices_event = None
+                            if kv_chunk.layer_work.page_ranges is not None:
+                                batches = self._prepare_layerwise_writes(
+                                    kv_chunk, progress
+                                )
+                            if not already_ready:
+                                kv_chunk.wait_event.synchronize()
+                                last_layer_ready = kv_chunk.wait_event
+                                kv_chunk.indices_event = None
                     kv_chunk.wait_event = None
                 if kv_chunk.indices_event is not None:
                     kv_chunk.indices_event.synchronize()
                     kv_chunk.indices_event = None
-                if isinstance(kv_chunk.prefill_kv_indices, torch.Tensor):
+                if batches is None and isinstance(
+                    kv_chunk.prefill_kv_indices, torch.Tensor
+                ):
                     kv_chunk.prefill_kv_indices = kv_chunk.prefill_kv_indices.numpy()
 
                 if (
@@ -3660,7 +3746,9 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                         chunked_dst_device_kv_indice = None
                         layer_work = kv_chunk.layer_work
                         full_entries = swa_indices = None
-                        if layer_work is not None:
+                        if batches is not None:
+                            transport, remote, batch = batches[req.mooncake_session_id]
+                        elif layer_work is not None:
                             # One reserved range is reused by every layer group.
                             # Never truncate a group and count it as complete.
                             full_entries = layer_work.full_entries
@@ -3732,7 +3820,9 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                         skip_kv, skip_state = self._get_dsa_cache_transfer_skip_flags(
                             target_rank_registration_info
                         )
-                        if (
+                        if batches is not None:
+                            ret = transport.write_prepared(remote, batch)
+                        elif (
                             len(kv_chunk.prefill_kv_indices) == 0
                             or not self.kv_args.kv_data_ptrs
                             or skip_kv

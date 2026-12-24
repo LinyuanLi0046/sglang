@@ -199,6 +199,7 @@ class WelmLayout:
             return
         room = sender.bootstrap_room
         peers = {}
+        whole_pages = True
         with manager.session_lock:
             destinations = manager.transfer_infos.get(room, {})
             for session, dst in destinations.items():
@@ -229,6 +230,10 @@ class WelmLayout:
                         return
                     self.validated_peers[session] = peer
                 peers[session] = (peer, dst)
+                whole_pages &= (
+                    manager.attn_tp_size == info.dst_attn_tp_size
+                    or peer.welm_whole_pages
+                )
         if not peers:
             return
         record = manager.send_record(room)
@@ -239,7 +244,7 @@ class WelmLayout:
             or record.layerwise is not None
         ):
             return
-        progress = RoomProgress(manager, room, peers, self.allocator)
+        progress = RoomProgress(manager, room, peers, self.allocator, whole_pages)
         sender.layerwise = record.layerwise = progress
         sender.register_staged_reads = progress.register_staged_reads
 
@@ -251,6 +256,7 @@ class LayerWork:
     swa_entries: tuple
     full_pages: tuple
     swa_pages: tuple
+    page_ranges: dict | None
     safe: bool = False
     _done: threading.Event | None = None
 
@@ -293,10 +299,18 @@ def _overlaps(pages, spans):
 class RoomProgress:
     """Two data queues share one producer, one terminal chunk and one room."""
 
-    def __init__(self, manager, room, peers, allocator):
+    def __init__(self, manager, room, peers, allocator, whole_pages):
         self.manager = manager
         self.room = room
         self.peers = peers
+        self.batch_whole_pages = (
+            whole_pages
+            and manager.max_transfer_batch_indices <= 0
+            and (
+                not manager.enable_custom_mem_pool
+                or manager.custom_mem_pool_type == "INTRA_NODE_NVLINK"
+            )
+        )
         self.allocator = allocator
         self.condition = threading.Condition()
         self.pending = {}
@@ -375,6 +389,10 @@ class RoomProgress:
 
     def finish(self, chunk):
         # Workers never wait for a sibling queue or for scheduler progress.
+        if chunk.layer_work is not None:
+            # Staged-read guards can outlive the transfer. Drop their cache
+            # reference outside the room lock.
+            chunk.layer_work.page_ranges = None
         m = self.manager
         failed = None
         with self.condition:
@@ -465,6 +483,8 @@ class SendRange:
     indices_event: object
     full_pages: tuple
     swa_pages: tuple
+    # Groups of this reservation share one transfer worker and fixed page maps.
+    page_ranges: dict | None
 
 
 class WelmKVStep:
@@ -570,6 +590,7 @@ class WelmKVStep:
                 event,
                 (first, first + len(indices)) if len(indices) else (),
                 swa_pages,
+                {} if progress.batch_whole_pages else None,
             )
             self.ranges.append(segment)
             for group_id, (full_entries, swa_entries) in enumerate(self.entries):
@@ -591,6 +612,7 @@ class WelmKVStep:
                 swa if use_swa else (),
                 segment.full_pages if use_full else (),
                 segment.swa_pages if use_swa else (),
+                segment.page_ranges,
             )
             self.manager.add_transfer_request(
                 sender.bootstrap_room,

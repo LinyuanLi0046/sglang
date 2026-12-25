@@ -745,7 +745,7 @@ class WelmMoE(nn.Module):
             if overlap_shared and mode != "prefill":
                 # Keep this main-stream copy alive until the shared stream rejoins.
                 shared_input = shared_hidden.clone()
-                if self.ep and mode in ("allreduce", "low_latency"):
+                if self.ep and mode == "allreduce":
                     staged_shared = _WelmSharedExpertOverlap(self, shared_input)
                 else:
                     shared = process_shared_expert(
@@ -841,7 +841,7 @@ class WelmSharedExpert(nn.Module):
 
 
 class _WelmSharedExpertOverlap:
-    """Stage the shared expert on one side stream for AllReduce and low-latency EP."""
+    """Stage one shared expert across the AllReduce MoE call on the same side stream."""
 
     def __init__(self, moe: WelmMoE, hidden: torch.Tensor):
         self.moe = moe

@@ -388,7 +388,7 @@ class AscendRunnerCore(MoeRunnerCore):
             group_list_type=group_list_type,
         )
         if shared is not None:
-            # Overlap shared down projection with AllReduce EP unpermute or MC2 combine.
+            # The next main-stream op is AllReduce EP's token unpermute.
             shared.run_down_proj()
         return AscendRunnerOutput(hidden_states=hidden_states)
 

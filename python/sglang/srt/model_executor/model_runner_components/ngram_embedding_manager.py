@@ -178,6 +178,26 @@ class NgramEmbeddingManager:
             batch_size=forward_batch.batch_size,
         )
 
+    def prepare_welm_mixed_tails(
+        self, forward_batch: ForwardBatch, num_prefill_rows: int
+    ) -> None:
+        """Replace rejected proposals with the bonus resolved at forward entry."""
+        from sglang.kernels.welm_kernels_npu.token_table import (
+            welmv4_token_table_decode_update_npu,
+        )
+
+        # Decode tails each extend by one token. Their bonus and prefix length
+        # are only final after the previous verify publishes its acceptance.
+        count = forward_batch.batch_size - num_prefill_rows
+        welmv4_token_table_decode_update_npu(
+            self.table,
+            forward_batch.input_ids[-count:],
+            forward_batch.req_pool_indices[num_prefill_rows:],
+            forward_batch.extend_prefix_lens[num_prefill_rows:],
+            None,
+            batch_size=count,
+        )
+
     def prepare_for_verify(self, forward_batch: ForwardBatch) -> None:
         """Stage a linear verify chain; the next round overwrites its rejected tail."""
         if self.use_welm_token_table_kernels:

@@ -86,6 +86,7 @@ class TestWelmMtpOE(CustomTestCase):
             (oe_lookup, "_welm_oe_previous"),
             (oe_lookup, "_welm_oe_lookup_kernel"),
             (token_table, "_welmv4_token_table_decode_update_kernel"),
+            (token_table, "_welmv4_token_table_ragged_update_kernel"),
         ):
             fn = getattr(module, name).fn
             self.enterContext(patch.object(module, name, InterpretedFunction(fn)))
@@ -127,6 +128,50 @@ class TestWelmMtpOE(CustomTestCase):
         self.assertEqual(self.table[3, 1].item(), 999)
         self.assertEqual(self.table[1, 4].item(), 29)
         self.assertEqual(self.table[0, 0].item(), 999)
+
+    def test_rejected_token_replaced_before_mixed_draft(self):
+        manager = NgramEmbeddingManager(
+            enabled=True, table=self.table, n=3, use_welm_token_table_kernels=True
+        )
+        batch = self.batch
+        batch.forward_mode = ForwardMode.TARGET_VERIFY
+        batch.spec_info = SimpleNamespace(draft_token_num=3)
+        batch.input_ids = self.ids([11, 32, 41, 29, 43, 47])
+        manager.prepare_for_verify(batch)
+        self.assertEqual(self.table[1, 5].item(), 43)
+
+        # Slot 3 prefills two tokens. Slot 1 accepted only 29, then the
+        # scheduler relayed 59 as a one-token mixed tail in place of 43.
+        batch.forward_mode = ForwardMode.MIXED
+        batch.extend_prefix_lens = self.ids([1, 5])
+        batch.extend_seq_lens_cpu = [2, 1]
+        batch.seq_lens = self.ids([3, 6])
+        batch.input_ids = self.ids([11, 32, 59])
+        manager.prepare_welm_mixed_tails(batch, num_prefill_rows=1)
+        self.assertEqual(self.table[3, :3].tolist(), [5, 11, 32])
+        self.assertEqual(self.table[1, 4:7].tolist(), [29, 59, 47])
+        self.check_rows([(11, 32, 79), (29, 59, 73)], selected=True)
+
+    def test_prebuilt_seeds_history_before_first_verify(self):
+        manager = NgramEmbeddingManager(
+            enabled=True, table=self.table, n=3, use_welm_token_table_kernels=True
+        )
+        batch = self.batch
+        batch.forward_mode = ForwardMode.PREBUILT
+        batch.reqs = [
+            SimpleNamespace(full_untruncated_fill_ids=[5, 11]),
+            SimpleNamespace(full_untruncated_fill_ids=[7, 9, 15, 23, 29]),
+        ]
+        self.table.fill_(999)
+        manager.prepare_for_forward(batch, chunked_req=None)
+        self.assertEqual(self.table[3, :3].tolist(), [5, 11, 999])
+        self.assertEqual(self.table[1, :5].tolist(), [999, 999, 15, 23, 29])
+        batch.forward_mode = ForwardMode.TARGET_VERIFY
+        batch.spec_info = SimpleNamespace(draft_token_num=2)
+        batch.input_ids = self.ids([11, 32, 29, 43])
+        manager.prepare_for_verify(batch)
+        self.model.is_nextn_model = False
+        self.check_rows([(0, 5, 11), (5, 11, 32), (15, 23, 29), (23, 29, 43)])
 
     def test_verify_tail_and_multiple_proposals(self):
         batch = self.batch

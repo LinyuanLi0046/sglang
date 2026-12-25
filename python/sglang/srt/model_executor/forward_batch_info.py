@@ -1417,6 +1417,15 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             if _is_npu and ret.forward_mode.is_target_verify():
                 # Stage verify tokens before NPU ngram lookup reads the token table.
                 model_runner.ngram_embedding_manager.prepare_for_verify(ret)
+            elif (
+                ret.forward_mode.is_mixed()
+                and model_runner.ngram_embedding_manager.use_welm_token_table_kernels
+                and not model_runner.is_draft_worker
+                and model_runner.spec_algorithm.is_eagle()
+            ):
+                model_runner.ngram_embedding_manager.prepare_welm_mixed_tails(
+                    ret, batch.num_prefill_rows()
+                )
 
         if model_runner.model_config.model_is_mrope:
             if spec_mrope_positions is not None:

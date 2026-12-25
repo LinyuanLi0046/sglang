@@ -325,12 +325,6 @@ class AscendRunnerCore(MoeRunnerCore):
             expert_tokens = self._pack_group_list(expert_tokens)
             group_list_type = 2
 
-        # Release shared SwiGLU after routing and packing, before either W13 path.
-        meta = running_state.get("meta_overlap_args")
-        shared = meta.get("welm_shared") if meta is not None else None
-        if shared is not None:
-            shared.run_activation()
-
         w13_kernel = self.config.layer.w13_kernel
 
         if not self._welm_step_clamp and _uses_fused_gmm1(w13_kernel, self.config):
@@ -387,9 +381,6 @@ class AscendRunnerCore(MoeRunnerCore):
             weight_prefix="w2",
             group_list_type=group_list_type,
         )
-        if shared is not None:
-            # The next main-stream op is AllReduce EP's token unpermute.
-            shared.run_down_proj()
         return AscendRunnerOutput(hidden_states=hidden_states)
 
 

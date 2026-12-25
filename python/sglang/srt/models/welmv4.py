@@ -1430,6 +1430,10 @@ class WelmModel(nn.Module):
         # ordinary OProj, or at layer zero for Decode. Pure DP stays local
         # across layers and only gathers the normalized input to each MoE.
         ar_layout = row_metadata.mirror if group_extend else row_metadata.normal
+        # AllReduce routes global rows even when this DP replica has no queries.
+        prefetch_ar_router = (
+            dp_ar and self.enable_weight_prefetch and ar_layout.global_rows > 0
+        )
         first_ar = None
         if group_extend and self.dp_mirror_transition:
             first_ar = self.first_mirror - 1
@@ -1439,7 +1443,7 @@ class WelmModel(nn.Module):
                     hidden,
                     residual,
                     ar_layout,
-                    prefetch=self.enable_weight_prefetch,
+                    prefetch=prefetch_ar_router,
                 )
         elif dp_ar and tp > 1 and not group_extend:
             first_ar = 0
@@ -1609,11 +1613,12 @@ class WelmModel(nn.Module):
                     residual,
                     ar_layout,
                     residual_slice=residual_slice,
-                    prefetch=self.enable_weight_prefetch and rows > 0,
+                    prefetch=prefetch_ar_router,
                 )
                 previous_sharded = False
                 continue
-            if prefetch:
+            prefetch_router = prefetch_ar_router if use_dp_ar else prefetch
+            if prefetch_router:
                 prepare_weight_cache(partial, layer.mlp.router_weight_t)
             if use_dp_ar and tp > 1:
                 if o_proj_out is None:
@@ -1639,7 +1644,7 @@ class WelmModel(nn.Module):
             if use_dp_ar and tp == 1:
                 ar_local.copy_(hidden)
                 hidden = parallel.tp_group.all_reduce(ar_buffer)
-            if prefetch:
+            if prefetch_router:
                 wait_cmo_stream()
             # Single-rank exp rounds only after adding routed, residual and
             # shared in FP32 at the last layer.

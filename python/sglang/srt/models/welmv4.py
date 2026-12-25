@@ -585,7 +585,15 @@ class WelmAttention(nn.Module):
         if prefetch:
             weight = self.o_proj.weight
             scale = getattr(self.o_proj, "weight_scale_inv", None)
-            prepare_weight_cache(out, [weight, scale] if scale is not None else weight)
+            # The CMO limit is per tensor. Reserve the full MXFP8 scale first.
+            budget = 4 * 1024 * 1024
+            if scale is not None:
+                budget -= scale.nbytes
+            prepare_weight_cache(
+                out,
+                [weight, scale] if scale is not None else weight,
+                PREFETCH_MAX_SIZE=budget,
+            )
         gate = (
             self.gate_proj(hidden)[0].unsqueeze(-1)
             if gate_input is None
@@ -645,6 +653,14 @@ class WelmMoE(nn.Module):
             gemm1_clamp_limit=clamp_for("moe_expert_swiglu_clamp_limit_layerwise"),
             reduce_results=False,
         )
+        if (
+            self.ep
+            and layer_id + 1 < config.num_hidden_layers
+            and envs.SGLANG_NPU_WELMV4_WEIGHT_PREFETCH.get()
+        ):
+            self.experts.dispatcher.register_pre_combine_hook(
+                self._prefetch_before_combine
+            )
         self.shared_expert = None
         self.shared_expert_gate = None
         self.prefill_megamoe = None
@@ -658,6 +674,11 @@ class WelmMoE(nn.Module):
             )
             if getattr(config, "has_shared_expert_gate", True):
                 self.shared_expert_gate = nn.Linear(config.hidden_size, 1, bias=False)
+
+    def _prefetch_before_combine(self, dispatcher, combine_input):
+        meta = dispatcher.meta_overlap_args
+        if meta is not None:
+            meta["prefetch_next_qkv"](self.layer_id, combine_input.hidden_states)
 
     def topk(self, hidden, logits):
         if not hidden.shape[0]:
@@ -697,6 +718,7 @@ class WelmMoE(nn.Module):
         megamoe_rows=0,
         local_slice=None,
         final_residual=None,
+        prefetch_next_qkv=None,
     ):
         if mode in ("standard", "allreduce") and not hidden.shape[0]:
             return hidden
@@ -743,14 +765,20 @@ class WelmMoE(nn.Module):
             # Decode steps and the prefill Mirror layers name their transport
             # explicitly; the Ascend dispatcher owns dispatch and combine.
             with get_forward().scoped(ascend_ops_transport=mode):
-                if staged_shared is None:
-                    routed = self.experts(hidden, topk)
-                else:
+                if staged_shared is not None:
                     self.experts.set_overlap_args(None, {"welm_shared": staged_shared})
-                    try:
-                        routed = self.experts(hidden, topk)
-                    finally:
+                if prefetch_next_qkv is not None:
+                    self.experts.dispatcher.set_overlap_args(
+                        None, {"prefetch_next_qkv": prefetch_next_qkv}
+                    )
+                try:
+                    routed = self.experts(hidden, topk)
+                finally:
+                    if prefetch_next_qkv is not None:
+                        self.experts.dispatcher.clear_overlap_args()
+                    if staged_shared is not None:
                         self.experts.clear_overlap_args()
+                if staged_shared is not None:
                     shared = staged_shared.output
         else:
             routed = self.experts(hidden, topk)
@@ -766,6 +794,8 @@ class WelmMoE(nn.Module):
                 shared = self._forward_shared_expert(shared_hidden)
             routed = routed + (shared.float() if final_residual is not None else shared)
         if not self.ep and get_parallel().moe_tp_size > 1:
+            if prefetch_next_qkv is not None:
+                prefetch_next_qkv(self.layer_id, routed)
             routed = get_parallel().moe_tp_group.all_reduce(routed)
         if local_slice is not None and not self.ep:
             routed = routed[local_slice]
@@ -1342,7 +1372,15 @@ class WelmModel(nn.Module):
         return (hidden + self.oe_gate_up_proj(out)[0]) * 0.5
 
     def _start_dp_allreduce(
-        self, layer, partial, residual, geometry, *, residual_slice=None, prefetch=False
+        self,
+        layer,
+        partial,
+        residual,
+        geometry,
+        *,
+        residual_slice=None,
+        prefetch=False,
+        prefetch_next_qkv=None,
     ):
         """Enter replicated MoE rows without a separate residual collective."""
         if prefetch:
@@ -1368,7 +1406,8 @@ class WelmModel(nn.Module):
         del summed
         if prefetch:
             wait_cmo_stream()
-        return layer.mlp(hidden, "allreduce"), residual
+        hidden = layer.mlp(hidden, "allreduce", prefetch_next_qkv=prefetch_next_qkv)
+        return hidden, residual
 
     def forward(
         self,
@@ -1421,6 +1460,18 @@ class WelmModel(nn.Module):
             layers = self.layers
         tp = parallel.attn_tp_size
         rows = hidden.shape[0]
+        prefetched_layer = None
+
+        def launch_next_qkv(layer_id, handle):
+            nonlocal prefetched_layer
+            next_id = layer_id + 1
+            # Attention consumes local rows even when MoE runs on global rows.
+            if rows and next_id < len(self.layers):
+                attn = self.layers[next_id].self_attn
+                prepare_weight_cache(handle, attn.get_qkv_prefetch_weights())
+                prefetched_layer = next_id
+
+        prefetch_next_qkv = launch_next_qkv if self.enable_weight_prefetch else None
         dp_ar = (
             self.ep
             and parallel.attn_dp_size > 1
@@ -1444,6 +1495,7 @@ class WelmModel(nn.Module):
                     residual,
                     ar_layout,
                     prefetch=prefetch_ar_router,
+                    prefetch_next_qkv=prefetch_next_qkv,
                 )
         elif dp_ar and tp > 1 and not group_extend:
             first_ar = 0
@@ -1483,7 +1535,7 @@ class WelmModel(nn.Module):
                 and (prefill_graph is None or mirror_phase)
             )
             prefetch_qkv = prefetch and prepared_q is None
-            if prefetch_qkv:
+            if prefetch_qkv and prefetched_layer != layer.layer_id:
                 prepare_weight_cache(hidden, layer.self_attn.get_qkv_prefetch_weights())
             if not resume:
                 hidden, residual = layer.prepare_attention(hidden, residual)
@@ -1614,6 +1666,7 @@ class WelmModel(nn.Module):
                     ar_layout,
                     residual_slice=residual_slice,
                     prefetch=prefetch_ar_router,
+                    prefetch_next_qkv=prefetch_next_qkv,
                 )
                 previous_sharded = False
                 continue
@@ -1649,9 +1702,13 @@ class WelmModel(nn.Module):
             # Single-rank exp rounds only after adding routed, residual and
             # shared in FP32 at the last layer.
             final = layer.layer_id == len(self.layers) - 1 and parallel.tp_size == 1
+            next_qkv = prefetch_next_qkv if prefetch else None
             if use_dp_ar:
                 hidden = layer.mlp(
-                    hidden, mode, local_slice=ar_layout.dp_slice if tp == 1 else None
+                    hidden,
+                    mode,
+                    local_slice=ar_layout.dp_slice if tp == 1 else None,
+                    prefetch_next_qkv=next_qkv,
                 )
             elif cross_dp:
                 if geometry.max_rows:
@@ -1663,6 +1720,7 @@ class WelmModel(nn.Module):
                         mode,
                         disable_shared_overlap=group_extend and not mirror,
                         local_slice=geometry.moe_local_slice,
+                        prefetch_next_qkv=next_qkv,
                     )
             elif mode == "allgather":
                 with get_forward().scoped(
@@ -1673,6 +1731,7 @@ class WelmModel(nn.Module):
                         hidden,
                         mode,
                         disable_shared_overlap=group_extend and not mirror,
+                        prefetch_next_qkv=next_qkv,
                     )
             elif mode == "prefill":
                 with get_forward().scoped(
@@ -1692,6 +1751,7 @@ class WelmModel(nn.Module):
                     mode,
                     disable_shared_overlap=group_extend and not mirror,
                     final_residual=residual if final else None,
+                    prefetch_next_qkv=next_qkv,
                 )
             if final:
                 residual = None

@@ -11,6 +11,7 @@ from sglang.kernels.welm_kernels_npu.welm_rope import welm_rope_tiles_from_lengt
 from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.npu.modules.welm_attention_gqa_preprocess import (
     gather_sharded_tail,
+    select_sharded_residual,
     write_mirror_kv,
 )
 from sglang.srt.layers.attention.base_attn_backend import SharedReadEnds
@@ -211,15 +212,20 @@ class WelmPrefillGraphAdapter:
             # Q already has global token order and TP-local heads.
             torch.index_select(q, 0, self.tails, out=self.tail_q)
             self.tail_q.masked_fill_(dummy[:, None], 0)
-        if sharded:
+        if sharded and not self.model.dp_mirror_transition:
             reduced = gather_sharded_tail(hidden, residual, self.tails, dummy)
             self.hidden.copy_(reduced[0])
             self.residual.copy_(reduced[1])
         else:
             torch.index_select(hidden, 0, self.tails, out=self.hidden)
-            torch.index_select(residual, 0, self.tails, out=self.residual)
             self.hidden.masked_fill_(dummy[:, None], 0)
-            self.residual.masked_fill_(dummy[:, None], 0)
+            if sharded:
+                # OProj has all rows but only the owner contributes residual.
+                # Mirror sums both at its own batch bucket width.
+                select_sharded_residual(residual, self.tails, dummy, out=self.residual)
+            else:
+                torch.index_select(residual, 0, self.tails, out=self.residual)
+                self.residual.masked_fill_(dummy[:, None], 0)
         torch.index_select(positions, 0, self.tails, out=self.positions)
         self.positions.masked_fill_(dummy, 0)
 

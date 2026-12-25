@@ -86,6 +86,7 @@ if is_npu():
         prepare_mirror_query,
         prepare_prefill_qkv_overlap,
         prepare_prefill_tail,
+        select_sharded_residual,
     )
     from sglang.srt.hardware_backend.npu.modules.welm_prefill_overlap import (
         WelmPrefillOverlap,
@@ -473,6 +474,12 @@ class WelmAttention(nn.Module):
             reduce_results=False,
             prefix=add_prefix("o_proj", prefix),
         )
+        self.can_write_dp_output = (
+            isinstance(self.o_proj.quant_method, UnquantizedLinearMethod)
+            and self.o_proj.weight.dtype == torch.bfloat16
+            and self.o_proj.bias is None
+            and not envs.SGLANG_ENABLE_DETERMINISTIC_INFERENCE.get()
+        )
 
         if rope_scaling is None:
             rope_scaling = {"type": "linear", "factor": 1 / self.compress}
@@ -549,6 +556,7 @@ class WelmAttention(nn.Module):
         prefetch=False,
         plan=None,
         prepared_q=None,
+        o_proj_out=None,
     ):
         if prepared_q is not None or mirror_kv is None:
             # The last ordinary layer and direct-write eager consumers pass Q.
@@ -590,6 +598,8 @@ class WelmAttention(nn.Module):
         out = out.reshape(-1, self.q_size)
         if plan is not None and plan.reduce_output:
             return project_and_reduce_scatter(plan, self.o_proj, out)
+        if o_proj_out is not None:
+            return self.o_proj(out, output_tensor=o_proj_out)[0]
         return self.o_proj(out)[0]
 
 
@@ -688,17 +698,21 @@ class WelmMoE(nn.Module):
         local_slice=None,
         final_residual=None,
     ):
-        if mode == "standard" and not hidden.shape[0]:
+        if mode in ("standard", "allreduce") and not hidden.shape[0]:
             return hidden
         fused = megamoe_rows > 0 and self.prefill_megamoe is not None
         if fused:
             # The custom collective needs equal shard sizes even on idle ranks.
             local_rows = hidden.shape[0]
             hidden = _pad_rows(hidden, megamoe_rows)
+        # Pure attention DP only consumes its own rows after the routed SUM.
+        # The router and local experts still see the complete batch on idle ranks.
+        local_ep = self.ep and local_slice is not None
+        shared_hidden = hidden[local_slice] if local_ep else hidden
         overlap_shared = (
             self.use_multi_stream
             and self.shared_expert is not None
-            and hidden.shape[0] > 0
+            and shared_hidden.shape[0] > 0
             and not disable_shared_overlap
             and not fused
         )
@@ -708,7 +722,7 @@ class WelmMoE(nn.Module):
             logits = torch.mm(hidden, self.router_weight_t, out_dtype=torch.float32)
             if overlap_shared and mode != "prefill":
                 # Keep this main-stream copy alive until the shared stream rejoins.
-                shared_input = hidden.clone()
+                shared_input = shared_hidden.clone()
                 if self.ep and mode == "allreduce":
                     staged_shared = _WelmSharedExpertOverlap(self, shared_input)
                 else:
@@ -740,14 +754,16 @@ class WelmMoE(nn.Module):
                     shared = staged_shared.output
         else:
             routed = self.experts(hidden, topk)
+        if local_ep:
+            routed = routed[local_slice]
         if final_residual is not None:
             routed = routed.float() + final_residual.float()
-        if self.shared_expert is not None and hidden.shape[0]:
+        if self.shared_expert is not None and shared_hidden.shape[0]:
             if overlap_shared:
                 wait_share_stream()
                 shared.record_stream(torch.get_device_module().current_stream())
             else:
-                shared = self._forward_shared_expert(hidden)
+                shared = self._forward_shared_expert(shared_hidden)
             routed = routed + (shared.float() if final_residual is not None else shared)
         if not self.ep and get_parallel().moe_tp_size > 1:
             routed = get_parallel().moe_tp_group.all_reduce(routed)
@@ -992,14 +1008,15 @@ class WelmModel(nn.Module):
                 "allgather" if parallel.attn_dp_enabled else "allreduce"
             )
             if parallel.attn_dp_enabled:
-                if self.mirror_mode != "allgather":
-                    raise ValueError(
-                        "WeLM target EP with attention DP requires mirror=allgather"
-                    )
-                if self.decode_mode not in ("allgather", "low_latency"):
+                if self.mirror_mode not in ("allgather", "allreduce"):
                     raise ValueError(
                         "WeLM target EP with attention DP requires "
-                        "decode=allgather or low_latency"
+                        "mirror=allgather or allreduce"
+                    )
+                if self.decode_mode not in ("allgather", "allreduce", "low_latency"):
+                    raise ValueError(
+                        "WeLM target EP with attention DP requires "
+                        "decode=allgather, allreduce or low_latency"
                     )
             else:
                 if self.mirror_mode != "allreduce":
@@ -1012,11 +1029,20 @@ class WelmModel(nn.Module):
                         "decode=allreduce or low_latency"
                     )
 
-        # EP AllReduce uses the full TP group, which is also attention TP
-        # whenever this transport is enabled. The two groups below may alias.
+        # With attention DP the routed SUM spans more ranks than attention TP.
         parallel.attn_tp_group.enable_hccl_outplace_all_reduce()
         if not self.ep:
             parallel.moe_tp_group.enable_hccl_outplace_all_reduce()
+        elif parallel.attn_dp_size > 1 and "allreduce" in (
+            self.decode_mode,
+            self.mirror_mode,
+        ):
+            if envs.SGLANG_SCHEDULER_SKIP_ALL_GATHER.get():
+                raise ValueError(
+                    "WeLM DP AllReduce requires scheduler row counts across DP "
+                    "ranks. Unset SGLANG_SCHEDULER_SKIP_ALL_GATHER."
+                )
+            parallel.tp_group.enable_hccl_outplace_all_reduce()
 
         offload = get_exec().offload
         host = offload.ple_offload_embedding
@@ -1182,6 +1208,18 @@ class WelmModel(nn.Module):
             )
             for i in range(config.num_hidden_layers)
         )
+        # PPLN switches the residual to FP32, including across later prenorm
+        # layers. Empty DP ranks must choose the same first SUM dtype as peers.
+        self.first_ppln = next(
+            (layer.layer_id for layer in self.layers if layer.ppln), len(self.layers)
+        )
+        self.dp_mirror_transition = (
+            self.ep
+            and parallel.attn_dp_size > 1
+            and parallel.attn_tp_size > 1
+            and self.mirror_mode == "allreduce"
+            and self.first_mirror < len(self.layers)
+        )
         self.norm = WelmV4FusedRMSNorm(config.hidden_size, config.rms_norm_eps)
         self.welm_megamoe = None
         if (
@@ -1303,6 +1341,35 @@ class WelmModel(nn.Module):
             out = self.parallel.attn_tp_group.all_reduce(out)
         return (hidden + self.oe_gate_up_proj(out)[0]) * 0.5
 
+    def _start_dp_allreduce(
+        self, layer, partial, residual, geometry, *, residual_slice=None, prefetch=False
+    ):
+        """Enter replicated MoE rows without a separate residual collective."""
+        if prefetch:
+            prepare_weight_cache(partial, layer.mlp.router_weight_t)
+        # O-norm precedes the residual add. Keep the two values separate, and
+        # preserve the unrounded PPLN residual even on an empty DP replica.
+        dtype = torch.float32 if layer.layer_id >= self.first_ppln else partial.dtype
+        packed = partial.new_zeros(
+            (2, geometry.global_rows, partial.shape[1]), dtype=dtype
+        )
+        packed[0, geometry.dp_slice].copy_(partial)
+        # Layer zero starts with replicated embeddings. At the Prompt boundary
+        # each rank owns a shard, or has already selected only its own tails.
+        if layer.layer_id != 0 or self.parallel.attn_tp_rank == 0:
+            target = packed[1, geometry.dp_slice]
+            if residual_slice is not None:
+                target = target[residual_slice]
+            target.copy_(residual[: target.shape[0]])
+            del target
+        summed = self.parallel.tp_group.all_reduce(packed)
+        del packed
+        hidden, residual = layer.prepare_moe(summed[0].to(partial.dtype), summed[1])
+        del summed
+        if prefetch:
+            wait_cmo_stream()
+        return layer.mlp(hidden, "allreduce"), residual
+
     def forward(
         self,
         ids,
@@ -1334,7 +1401,8 @@ class WelmModel(nn.Module):
             megamoe_rows = self.welm_megamoe.prefill_rows(forward_batch, prefill_graph)
 
         if mirror_phase:
-            # Prompt already ran prepare_attention for the first layer here.
+            # Mixed DP/TP resumes before the last Prompt MoE. Other modes
+            # resume after prepare_attention of the first single-query layer.
             hidden, residual, positions, tail_q = prefill_graph.mirror_inputs(
                 forward_batch.batch_size
             )
@@ -1353,6 +1421,29 @@ class WelmModel(nn.Module):
             layers = self.layers
         tp = parallel.attn_tp_size
         rows = hidden.shape[0]
+        dp_ar = (
+            self.ep
+            and parallel.attn_dp_size > 1
+            and (self.mirror_mode if group_extend else self.decode_mode) == "allreduce"
+        )
+        # With attention TP, enter the global layout just after the last
+        # ordinary OProj, or at layer zero for Decode. Pure DP stays local
+        # across layers and only gathers the normalized input to each MoE.
+        ar_layout = row_metadata.mirror if group_extend else row_metadata.normal
+        first_ar = None
+        if group_extend and self.dp_mirror_transition:
+            first_ar = self.first_mirror - 1
+            if mirror_phase:
+                hidden, residual = self._start_dp_allreduce(
+                    self.layers[first_ar],
+                    hidden,
+                    residual,
+                    ar_layout,
+                    prefetch=self.enable_weight_prefetch,
+                )
+        elif dp_ar and tp > 1 and not group_extend:
+            first_ar = 0
+        ar_buffer = None
         # MAX_LEN can present a local Decode/Idle as EXTEND. Prompt graphs
         # instead use the fixed collective schedule of the captured bucket.
         overlap_buffers = None
@@ -1377,7 +1468,11 @@ class WelmModel(nn.Module):
             # The resumed ordinary layer uses Mirror rows and transport, but
             # keeps its own attention weights, KV cache and window.
             mirror = mirror_phase or layer.layer_id >= self.first_mirror
-            resume = mirror_phase and layer.layer_id == self.first_tail_layer
+            resume = (
+                mirror_phase
+                and first_ar is None
+                and layer.layer_id == self.first_tail_layer
+            )
             prepared_q = tail_q if resume else None
             prefetch = (
                 self.enable_weight_prefetch and rows > 0 and (not group_extend or mirror)
@@ -1388,12 +1483,22 @@ class WelmModel(nn.Module):
                 prepare_weight_cache(hidden, layer.self_attn.get_qkv_prefetch_weights())
             if not resume:
                 hidden, residual = layer.prepare_attention(hidden, residual)
+            if first_ar is not None and layer.layer_id > first_ar:
+                # Only Attention reads local rows. Keep the global residual for
+                # post-attention norm, including on ranks with no local queries.
+                hidden = hidden[ar_layout.dp_slice]
             plan = None
             if overlap_buffers is not None and not mirror:
                 plan = self.prefill_overlap.plan(
                     layer.self_attn, hidden, rows, previous_sharded, overlap_buffers
                 )
-            if row_metadata.can_trim and layer.layer_id == self.first_tail_layer:
+                if layer.layer_id == first_ar and plan is not None:
+                    plan = plan._replace(rs_slices=(), hcom=None)
+            if (
+                first_ar is None
+                and row_metadata.can_trim
+                and layer.layer_id == self.first_tail_layer
+            ):
                 tail_inputs = prepare_prefill_tail(
                     layer.self_attn,
                     hidden,
@@ -1427,10 +1532,22 @@ class WelmModel(nn.Module):
                 mode = self.decode_mode
                 if group_extend:
                     mode = self.mirror_mode if mirror else "prefill"
-            # Non-EP DP attention gathers rows in the model; EP dispatch owns
-            # any cross-rank MoE communication.
+            # Non-EP DP uses the existing sharded gather. DP AllReduce instead
+            # assigns one disjoint interval per attention replica.
             cross_dp = parallel.attn_dp_size > 1 and not self.ep
             sharded = tp > 1 and (self.ep and mode != "allreduce" or cross_dp)
+            use_dp_ar = dp_ar and mode == "allreduce" and layer.layer_id != first_ar
+            o_proj_out = None
+            if use_dp_ar:
+                if ar_buffer is None:
+                    # HCCL outplace leaves the other DP intervals zero. Allocate
+                    # once inside this forward (or captured graph), never per layer.
+                    ar_buffer = hidden.new_zeros(
+                        (ar_layout.global_rows, hidden.shape[1])
+                    )
+                    ar_local = ar_buffer[ar_layout.dp_slice]
+                if tp > 1 and layer.self_attn.can_write_dp_output:
+                    o_proj_out = ar_local
             if prefetch_qkv:
                 wait_cmo_stream()
             # Eager consumers with raw KV still need the full positions for K.
@@ -1455,14 +1572,54 @@ class WelmModel(nn.Module):
                     prefetch=prefetch,
                     plan=plan,
                     prepared_q=prepared_q,
+                    o_proj_out=o_proj_out,
                 )
                 if rows
                 else hidden
             )
+            if layer.layer_id == first_ar:
+                residual_slice = None
+                if group_extend:
+                    # Prompt retains full QKV and cache writes. Hand off OProj
+                    # partials before RS; the Mirror graph finishes this layer.
+                    if prefill_graph is not None:
+                        prefill_graph.finish_prompt(
+                            partial,
+                            residual,
+                            positions,
+                            mirror_kv,
+                            None,
+                            previous_sharded,
+                        )
+                        return None
+                    if row_metadata.can_trim:
+                        tail = forward_batch.extend_seq_lens.cumsum(0) - 1
+                        rows = tail.numel()
+                        partial = partial.index_select(0, tail)
+                        residual = (
+                            select_sharded_residual(residual, tail)
+                            if previous_sharded
+                            else residual.index_select(0, tail)
+                        )
+                    elif previous_sharded:
+                        residual_slice = row_metadata.normal.residual_slice
+                hidden, residual = self._start_dp_allreduce(
+                    layer,
+                    partial,
+                    residual,
+                    ar_layout,
+                    residual_slice=residual_slice,
+                    prefetch=self.enable_weight_prefetch and rows > 0,
+                )
+                previous_sharded = False
+                continue
             if prefetch:
                 prepare_weight_cache(partial, layer.mlp.router_weight_t)
-            shard_rows = geometry.shard_rows
-            if sharded and rows:
+            if use_dp_ar and tp > 1:
+                if o_proj_out is None:
+                    ar_local.copy_(partial)
+                partial = parallel.tp_group.all_reduce(ar_buffer)
+            elif sharded and rows:
                 if plan is None or not plan.reduce_output:
                     partial = attn_tp_reduce_scatter(
                         _pad_rows(partial, geometry.padded_rows).contiguous()
@@ -1479,12 +1636,19 @@ class WelmModel(nn.Module):
                 if previous_sharded and rows:
                     residual = attn_tp_gather(residual, owned=True)[:rows]
             hidden, residual = layer.prepare_moe(partial, residual)
+            if use_dp_ar and tp == 1:
+                ar_local.copy_(hidden)
+                hidden = parallel.tp_group.all_reduce(ar_buffer)
             if prefetch:
                 wait_cmo_stream()
             # Single-rank exp rounds only after adding routed, residual and
             # shared in FP32 at the last layer.
             final = layer.layer_id == len(self.layers) - 1 and parallel.tp_size == 1
-            if cross_dp:
+            if use_dp_ar:
+                hidden = layer.mlp(
+                    hidden, mode, local_slice=ar_layout.dp_slice if tp == 1 else None
+                )
+            elif cross_dp:
                 if geometry.max_rows:
                     gathered = parallel.tp_group.all_gather(
                         _pad_rows(hidden, geometry.max_rows).contiguous(), dim=0
@@ -1528,6 +1692,9 @@ class WelmModel(nn.Module):
                 residual = None
                 hidden = hidden.to(self.norm.weight.dtype)
             previous_sharded = sharded
+        if first_ar is not None:
+            hidden = hidden[ar_layout.dp_slice]
+            residual = residual[ar_layout.dp_slice]
         if hidden.shape[0]:
             if residual is None:
                 hidden = self.norm(hidden)[0]

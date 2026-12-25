@@ -381,6 +381,8 @@ class WelmPhaseRowMetadata:
     """Final Host communication geometry for one WeLM layer phase."""
 
     full_rows_cpu: List[int]
+    global_rows: int
+    dp_slice: slice
     attn_tp_row_sizes_cpu: List[int]
     max_rows: int
     shard_rows: int
@@ -421,10 +423,14 @@ def build_welm_layer_row_metadata(
         ]
         shard_rows = (full_rows[dp_slot] + tp_size - 1) // tp_size
         max_rows = max(row_sizes)
+        # AllReduce packs each DP replica once, before attention-TP sharding.
+        dp_start = sum(full_rows[:dp_slot])
         residual_start = parallel.attn_tp_rank * shard_rows
         moe_start = parallel.tp_rank * max_rows
         return WelmPhaseRowMetadata(
             full_rows_cpu=full_rows,
+            global_rows=sum(full_rows),
+            dp_slice=slice(dp_start, dp_start + full_rows[dp_slot]),
             attn_tp_row_sizes_cpu=row_sizes,
             max_rows=max_rows,
             shard_rows=shard_rows,

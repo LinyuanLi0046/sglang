@@ -1007,18 +1007,7 @@ class WelmModel(nn.Module):
             self.mirror_mode = ops.mirror or (
                 "allgather" if parallel.attn_dp_enabled else "allreduce"
             )
-            if parallel.attn_dp_enabled:
-                if self.mirror_mode not in ("allgather", "allreduce"):
-                    raise ValueError(
-                        "WeLM target EP with attention DP requires "
-                        "mirror=allgather or allreduce"
-                    )
-                if self.decode_mode not in ("allgather", "allreduce", "low_latency"):
-                    raise ValueError(
-                        "WeLM target EP with attention DP requires "
-                        "decode=allgather, allreduce or low_latency"
-                    )
-            else:
+            if not parallel.attn_dp_enabled:
                 if self.mirror_mode != "allreduce":
                     raise ValueError(
                         "WeLM target EP with attention TP requires mirror=allreduce"

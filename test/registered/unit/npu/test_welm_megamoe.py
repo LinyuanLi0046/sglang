@@ -155,6 +155,7 @@ class TestWelmMegaMoE(CustomTestCase):
             parallel=SimpleNamespace(attn_tp_size=2, attn_dp_size=dp),
             layers=[SimpleNamespace(mlp=mlp)],
             first_mirror=1,
+            dp_mirror_transition=False,
         )
         with (
             patch.object(welm_megamoe, "get_exec") as get_exec,

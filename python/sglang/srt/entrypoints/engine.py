@@ -33,6 +33,7 @@ import tempfile
 import threading
 import time
 import types
+from functools import partial
 from typing import (
     Any,
     AsyncIterator,
@@ -203,6 +204,13 @@ class SchedulerInitResult:
     # listener.
     scheduler_procs: List[Any] = dataclasses.field(default_factory=list)
     rust_listener_procs: List[Any] = dataclasses.field(default_factory=list)
+    npu_affinity_plans: List[Any] = dataclasses.field(default_factory=list)
+
+    def finalize_npu_affinity(self) -> None:
+        from sglang.srt.utils.npu_affinity import finalize_npu_affinity
+
+        finalize_npu_affinity(self.npu_affinity_plans)
+        self.npu_affinity_plans.clear()
 
 
 def init_tokenizer_manager(
@@ -964,7 +972,9 @@ class Engine(EngineScoreMixin, EngineBase):
                         with (
                             memory_saver_adapter.configure_subprocess(),
                             foundry_adapter.configure_subprocess(server_args),
-                            numa_utils.configure_subprocess(server_args, gpu_id),
+                            numa_utils.configure_subprocess(
+                                server_args, gpu_id, run_scheduler_process_func
+                            ),
                         ):
                             proc.start()
 
@@ -1005,9 +1015,12 @@ class Engine(EngineScoreMixin, EngineBase):
 
         all_child_pids = [proc.pid for proc in scheduler_procs]
         scheduler_infos = []
+        npu_affinity_plans = []
 
         def wait_for_ready():
             infos = _wait_for_scheduler_ready(scheduler_pipe_readers, scheduler_procs)
+            for info in infos:
+                npu_affinity_plans.extend(info.pop("npu_affinity_plans", ()))
             # Each PP stage reports only its own L3 pools; give every info the merged layout.
             merge_scheduler_info_layouts(infos)
             scheduler_infos.extend(infos)
@@ -1040,6 +1053,7 @@ class Engine(EngineScoreMixin, EngineBase):
                 block_until_scheduler_exits=block_until_scheduler_exits,
                 scheduler_procs=local_scheduler_procs,
                 rust_listener_procs=rust_listener_procs,
+                npu_affinity_plans=npu_affinity_plans,
             ),
             scheduler_procs,
         )
@@ -1184,6 +1198,7 @@ class Engine(EngineScoreMixin, EngineBase):
         run_detokenizer_process_func: Callable,
         port_args: Optional[PortArgs] = None,
         placement_group=None,
+        defer_npu_affinity: bool = False,
     ) -> Tuple[
         TokenizerManager,
         TemplateManager,
@@ -1264,6 +1279,23 @@ class Engine(EngineScoreMixin, EngineBase):
             raise
 
         # Launch scheduler processes
+        if (
+            run_scheduler_process_func is run_scheduler_process
+            and envs.SGLANG_SET_CPU_AFFINITY.get()
+            and get_device().device == "npu"
+            and not get_device().use_ray
+        ):
+            # Only a single local Python HTTP server owns a common warmup boundary.
+            defer = (
+                defer_npu_affinity
+                and get_parallel().nnodes == 1
+                and get_serving().tokenizer_worker_num == 1
+                and not envs.SGLANG_RUST_SERVER.get()
+            )
+            run_scheduler_process_func = partial(
+                run_scheduler_process,
+                npu_affinity="after_warmup" if defer else "after_init",
+            )
         # Passed only when there is one: this hook is an override point, and a
         # subclass written against the three-argument signature must keep working.
         launch_kwargs = (

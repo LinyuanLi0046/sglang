@@ -2242,6 +2242,11 @@ class Envs:
     # NUMA and CPU affinity
     # ===================================================================
     SGLANG_SET_CPU_AFFINITY = EnvBool(False)
+    # Ascend schedulers only. Zero uses all eligible cores in the NPU's share.
+    SGLANG_NPU_AFFINITY_PCORES_PER_PROC = EnvInt(0)
+    SGLANG_NPU_AFFINITY_ONE_CPU_PER_CORE = EnvBool(False)
+    SGLANG_NPU_AFFINITY_DEBUG_THREADS = EnvBool(False)
+    SGLANG_NPU_MIGRATE_PAGES = EnvBool(False)
     SGLANG_DISABLE_THP = EnvBool(False)
     SGLANG_NUMA_BIND_V2 = EnvBool(True)
     SGLANG_AUTO_NUMA_BIND = EnvBool(True)

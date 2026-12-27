@@ -856,7 +856,9 @@ class DataParallelController:
                         )
                         with (
                             memory_saver_adapter.configure_subprocess(),
-                            numa_utils.configure_subprocess(server_args, gpu_id),
+                            numa_utils.configure_subprocess(
+                                server_args, gpu_id, self.run_scheduler_process_func
+                            ),
                         ):
                             proc.start()
                         self.scheduler_procs.append(proc)
@@ -914,6 +916,10 @@ class DataParallelController:
             for info in self._scheduler_init_infos:
                 if info.get("router_l3_layout"):
                     init_info["router_l3_layout"] = info["router_l3_layout"]
+                if "npu_affinity_plans" in info:
+                    init_info.setdefault("npu_affinity_plans", []).extend(
+                        info["npu_affinity_plans"]
+                    )
         if layout is not None:
             init_info["hicache_object_layout"] = layout
         return init_info

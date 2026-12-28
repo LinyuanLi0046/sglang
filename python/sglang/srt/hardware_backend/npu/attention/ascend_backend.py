@@ -5302,17 +5302,16 @@ class AscendAttnMultiStepDraftBackend:
         frozen = "WeLMV4MoeForCausalLMNextN" in (
             getattr(model_runner.model_config.hf_config, "architectures", None) or ()
         )
-        count = 1 if frozen else speculative_num_steps
         self._metadata_backends = [
             self.backend_cls(model_runner, speculative_step_id=step_id)
-            for step_id in range(count)
+            for step_id in range(1 if frozen else speculative_num_steps)
         ]
-        self.attn_backends = (
-            self._metadata_backends * speculative_num_steps
-            if frozen
-            else self._metadata_backends
+        self.attn_backends = self._metadata_backends
+        if frozen:
+            self.attn_backends = self._metadata_backends * speculative_num_steps
+        self.needs_cpu_seq_lens = any(
+            b.needs_cpu_seq_lens for b in self._metadata_backends
         )
-        self.needs_cpu_seq_lens = any(b.needs_cpu_seq_lens for b in self.attn_backends)
 
     def common_template(self, forward_batch: ForwardBatch, call_fn: int):
         assert forward_batch.spec_info is not None
@@ -5350,7 +5349,6 @@ class AscendAttnMultiStepDraftBackend:
 
     def init_forward_metadata(self, forward_batch: ForwardBatch):
         def call_fn(i, forward_batch):
-            assert forward_batch.spec_info is not None
             self.attn_backends[i].init_forward_metadata(forward_batch)
 
         self.common_template(forward_batch, call_fn)

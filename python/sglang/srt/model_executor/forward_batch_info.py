@@ -1423,7 +1423,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
                 and not model_runner.is_draft_worker
                 and model_runner.spec_algorithm.is_eagle()
             ):
-                model_runner.ngram_embedding_manager.prepare_welm_mixed_tails(
+                model_runner.ngram_embedding_manager.prepare_welm_mtp(
                     ret, batch.num_prefill_rows()
                 )
 

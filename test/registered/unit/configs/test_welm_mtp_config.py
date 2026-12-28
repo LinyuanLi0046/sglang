@@ -88,6 +88,13 @@ class TestWelmMTPConfig(CustomTestCase):
                         resolution_result(args, "speculative_" + field), expected
                     )
 
+    def test_linear_width_uses_eagle_resolution(self):
+        args = _nextn_args()
+        args.speculative_num_steps = 2
+        args.speculative_num_draft_tokens = 4
+        handle_speculative_decoding(args)
+        self.assertEqual(resolution_result(args, "speculative_num_draft_tokens"), 3)
+
     def test_draft_shares_checkpoint_and_vocabulary(self):
         args = _nextn_args()
         args.speculative_draft_model_path = "other"

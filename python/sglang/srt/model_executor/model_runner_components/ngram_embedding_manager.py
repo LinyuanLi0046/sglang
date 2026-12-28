@@ -178,46 +178,34 @@ class NgramEmbeddingManager:
             batch_size=forward_batch.batch_size,
         )
 
-    def prepare_welm_mixed_tails(
-        self, forward_batch: ForwardBatch, num_prefill_rows: int
+    def prepare_welm_mtp(
+        self, forward_batch: ForwardBatch, num_prefill_rows: int = 0
     ) -> None:
-        """Replace rejected proposals with the bonus resolved at forward entry."""
+        """Stage the verify chain or replace rejected proposals with mixed decode tails."""
         from sglang.kernels.welm_kernels_npu.token_table import (
             welmv4_token_table_decode_update_npu,
         )
 
-        # Decode tails each extend by one token. Their bonus and prefix length
-        # are only final after the previous verify publishes its acceptance.
+        tokens = forward_batch.input_ids
+        rows = forward_batch.req_pool_indices
         count = forward_batch.batch_size - num_prefill_rows
+        if forward_batch.forward_mode.is_mixed():
+            # Each decode tail extends its accepted prefix by one bonus token.
+            tokens = tokens[-count:]
+            rows = rows[num_prefill_rows:]
+            starts = forward_batch.extend_prefix_lens[num_prefill_rows:]
+            width = 1
+        else:
+            starts = forward_batch.seq_lens
+            width = forward_batch.spec_info.draft_token_num
         welmv4_token_table_decode_update_npu(
-            self.table,
-            forward_batch.input_ids[-count:],
-            forward_batch.req_pool_indices[num_prefill_rows:],
-            forward_batch.extend_prefix_lens[num_prefill_rows:],
-            None,
-            batch_size=count,
+            self.table, tokens, rows, starts, None, batch_size=count, width=width
         )
 
     def prepare_for_verify(self, forward_batch: ForwardBatch) -> None:
         """Stage a linear verify chain; the next round overwrites its rejected tail."""
         if self.use_welm_token_table_kernels:
-            from sglang.kernels.welm_kernels_npu.token_table import (
-                welmv4_token_table_decode_update_npu,
-            )
-
-            # The window begins at the old bonus. After acceptance, its first
-            # accept_len entries are exactly the new committed history. Draft
-            # carries the replacement bonus separately until the next verify.
-            welmv4_token_table_decode_update_npu(
-                self.table,
-                forward_batch.input_ids,
-                forward_batch.req_pool_indices,
-                forward_batch.seq_lens,
-                None,
-                batch_size=forward_batch.batch_size,
-                width=forward_batch.spec_info.draft_token_num,
-            )
-            return
+            return self.prepare_welm_mtp(forward_batch)
         info = forward_batch.ngram_embedding_info
         _update_token_table(
             tokens=forward_batch.input_ids.to(self.table.dtype),

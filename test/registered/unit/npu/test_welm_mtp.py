@@ -10,6 +10,8 @@ from torch import nn
 from sglang.srt.model_executor import forward_batch_info
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.models import welmv4, welmv4_nextn
+from sglang.srt.speculative import eagle_utils
+from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.ascend.test_ascend_utils import maybe_stub_npu
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -39,6 +41,76 @@ def _attention(base, mx):
             torch.arange(8).view(-1, 1) + base, requires_grad=False
         )
     return attn
+
+
+class TestWelmMTPAllocation(CustomTestCase):
+    def setUp(self):
+        self.batch = batch = Mock(device="cpu", seq_lens_cpu=None)
+        batch.model_config.hf_config.architectures = ["WeLMV4MoeForCausalLM"]
+        batch.spec_algorithm = SpeculativeAlgorithm.EAGLE
+        batch.token_to_kv_pool_allocator.page_size = 128
+        batch.req_to_token_pool.row_width = 256
+        batch.reqs = [self.req(122)]
+        # Two speculative steps reserve two three-token windows.
+        ahead = patch(
+            "sglang.srt.mem_cache.allocation_sizing.get_decode_ahead", return_value=6
+        )
+        ahead.start()
+        self.addCleanup(ahead.stop)
+
+    @staticmethod
+    def req(length):
+        return NS(
+            decode_batch_idx=0, kv=Mock(kv_allocated_len=128, kv_committed_len=length)
+        )
+
+    def test_no_growth_keeps_accounting_without_copy(self):
+        batch = self.batch
+        with (
+            patch.object(eagle_utils, "_is_npu", True),
+            patch.object(torch.Tensor, "to") as copy,
+        ):
+            eagle_utils.eagle_prepare_for_decode(batch)
+            copy.assert_not_called()
+            self.assertEqual(batch.max_seq_len_host, 128)
+            self.assertEqual(batch.reqs[0].decode_batch_idx, 1)
+            batch.reqs[0].kv.allocate_spec_decode.assert_called_once_with(128)
+            batch.req_to_token_pool.row_width = 127
+            with self.assertRaisesRegex(RuntimeError, "row width"):
+                eagle_utils.eagle_prepare_for_decode(batch)
+
+    def test_one_request_crosses_page(self):
+        self.batch.reqs.append(self.req(123))
+        with (
+            patch.object(eagle_utils, "_is_npu", True),
+            patch.object(
+                eagle_utils, "async_h2d_stack", wraps=eagle_utils.async_h2d_stack
+            ) as stack,
+            patch.object(eagle_utils, "alloc_for_spec_decode") as alloc,
+        ):
+            eagle_utils.eagle_prepare_for_decode(self.batch)
+        stack.assert_called_once()
+        args = alloc.call_args.kwargs
+        self.assertEqual(args["num_needed_tokens"], 128)
+        self.assertEqual(args["cur_kv_lens"].tolist(), [128, 128])
+        self.assertEqual(args["nxt_kv_lens"].tolist(), [128, 256])
+
+    def test_other_paths_keep_both_copies(self):
+        welm = "WeLMV4MoeForCausalLM"
+        for npu, algo, arch in (
+            (True, SpeculativeAlgorithm.EAGLE, "Other"),
+            (True, SpeculativeAlgorithm.NGRAM, welm),
+            (True, SpeculativeAlgorithm.EAGLE3, welm),
+            (False, SpeculativeAlgorithm.EAGLE, welm),
+        ):
+            self.batch.spec_algorithm = algo
+            self.batch.model_config.hf_config.architectures = [arch]
+            with (
+                patch.object(eagle_utils, "_is_npu", npu),
+                patch.object(torch.Tensor, "to") as copy,
+            ):
+                eagle_utils.eagle_prepare_for_decode(self.batch)
+                self.assertEqual(copy.call_count, 2)
 
 
 class TestWelmMTP(CustomTestCase):

@@ -147,7 +147,7 @@ class TestWelmMtpOE(CustomTestCase):
         batch.extend_seq_lens_cpu = [2, 1]
         batch.seq_lens = self.ids([3, 6])
         batch.input_ids = self.ids([11, 32, 59])
-        manager.prepare_welm_mixed_tails(batch, num_prefill_rows=1)
+        manager.prepare_welm_mtp(batch, num_prefill_rows=1)
         self.assertEqual(self.table[3, :3].tolist(), [5, 11, 32])
         self.assertEqual(self.table[1, 4:7].tolist(), [29, 59, 47])
         self.check_rows([(11, 32, 79), (29, 59, 73)], selected=True)

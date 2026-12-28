@@ -1484,14 +1484,13 @@ def _handle_eagle_family(server_args: ServerArgs) -> None:
         steps = cfg.speculative_num_steps
         if steps is None:
             steps, _, _ = _auto_choose_speculative_params(server_args, model_arch)
-        if steps < 1 or cfg.speculative_num_draft_tokens not in (None, steps + 1):
-            raise ValueError("WeLMv4 MTP requires positive steps and steps + 1 tokens.")
+        if steps < 1:
+            raise ValueError("WeLMv4 MTP requires positive speculative steps.")
         declare_resolution(
             server_args,
             "_handle_eagle_family",
             speculative_num_steps=steps,
             speculative_eagle_topk=1,
-            speculative_num_draft_tokens=steps + 1,
         )
 
     if welm_mtp or model_arch in [

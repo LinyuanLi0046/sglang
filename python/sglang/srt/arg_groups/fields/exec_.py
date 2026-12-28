@@ -1115,8 +1115,9 @@ class ExecMoe(msgspec.Struct):
             "WeLM EP requires TP=EP. With attention TP, prefill accepts "
             "alltoallv (default) or allgather, mirror only accepts allreduce "
             "(default), and decode accepts low_latency or allreduce. With "
-            "attention DP, prefill requires allgather, mirror only accepts "
-            "allgather (default), and decode accepts low_latency or allgather. "
+            "attention DP, prefill requires allgather, mirror accepts allgather "
+            "(default) or allreduce, and decode accepts low_latency, allgather "
+            "or allreduce. "
             "Decode defaults to low_latency in both cases. The mirror field "
             "selects the prefill Mirror suffix."
         ),

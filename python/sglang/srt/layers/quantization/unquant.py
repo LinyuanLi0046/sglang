@@ -1278,6 +1278,8 @@ class UnquantizedLinearMethod(LinearMethodBase):
             output, x, layer.weight, torch.bfloat16
         ):
             _sm12x_bf16_gemv(x, layer.weight, out=output)
+        elif _is_npu:
+            torch.matmul(x, layer.weight.t(), out=output)
         else:
             torch.mm(x, layer.weight.t(), out=output)
         if bias is not None:

@@ -65,7 +65,11 @@ class WelmPrefillMegaMoE:
         self.capacity = min(_MAX_TOKENS_PER_RANK, ceil_div(tokens, self.tp))
         self.mlps = []
         dispatch_dtype = None
-        for layer in model.layers[: model.first_mirror]:
+        # Mixed DP/TP runs the last Prompt MLP with the Mirror AllReduce.
+        end = model.first_mirror
+        if model.dp_mirror_transition:
+            end -= 1
+        for layer in model.layers[:end]:
             mlp = layer.mlp
             shared = mlp.shared_expert
             experts = mlp.experts

@@ -229,21 +229,30 @@ def write_mirror_kv(attention, positions, raw_kv):
     backend.write_welm_prefill_kv(attention.attn, k, v)
 
 
-def gather_sharded_tail(hidden, residual, tails, dummy=None):
-    # Each tail belongs to one contiguous RS shard. Restore only those rows
-    # on every rank, with a single FP32 sum for gate and residual.
-    parallel = get_parallel()
-    rows = hidden.shape[0]
-    local = tails - parallel.attn_tp_rank * rows
+def _sharded_tail_indices(rows, tails, dummy):
+    local = tails - get_parallel().attn_tp_rank * rows
     safe = local.clamp(0, rows - 1)
     drop = local != safe
     if dummy is not None:
         drop = drop | dummy
+    return safe, drop
+
+
+def select_sharded_residual(residual, tails, dummy=None, *, out=None):
+    """Only the owner contributes this row to the first DP attention SUM."""
+    safe, drop = _sharded_tail_indices(residual.shape[0], tails, dummy)
+    return torch.index_select(residual, 0, safe, out=out).masked_fill_(drop[:, None], 0)
+
+
+def gather_sharded_tail(hidden, residual, tails, dummy=None):
+    # Each tail belongs to one contiguous RS shard. Restore only those rows
+    # on every rank, with a single FP32 sum for gate and residual.
+    safe, drop = _sharded_tail_indices(hidden.shape[0], tails, dummy)
     packed = torch.stack(
         (hidden.index_select(0, safe).float(), residual.index_select(0, safe).float())
     )
     packed.masked_fill_(drop[None, :, None], 0)
-    return parallel.attn_tp_group.all_reduce(packed)
+    return get_parallel().attn_tp_group.all_reduce(packed)
 
 
 def prepare_prefill_tail(

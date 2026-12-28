@@ -31,6 +31,7 @@ from typing import (
     Deque,
     Dict,
     List,
+    Literal,
     Optional,
     Sequence,
     Set,
@@ -7823,6 +7824,7 @@ def configure_scheduler_process(
     display_tp_rank: Optional[int] = None,
     display_dp_rank: Optional[int] = None,
     display_moe_ep_rank: Optional[int] = None,
+    npu_affinity_managed: bool = False,
 ) -> None:
     """Configure scheduler worker logging and process title.
 
@@ -7864,11 +7866,11 @@ def configure_scheduler_process(
     suppress_other_loggers()
 
     # Set cpu affinity to this gpu process
-    if envs.SGLANG_SET_CPU_AFFINITY.get():
+    if not npu_affinity_managed and envs.SGLANG_SET_CPU_AFFINITY.get():
         set_gpu_proc_affinity(gpu_id)
     if envs.SGLANG_DISABLE_THP.get():
         disable_transparent_hugepages()
-    if not envs.SGLANG_NUMA_BIND_V2.get():
+    if not npu_affinity_managed and not envs.SGLANG_NUMA_BIND_V2.get():
         numa_node = get_numa_node_if_available(server_args, gpu_id)
         if numa_node is not None:
             numa_bind_to_node(numa_node)
@@ -7885,7 +7887,15 @@ def run_scheduler_process(
     display_tp_rank: Optional[int] = None,
     display_dp_rank: Optional[int] = None,
     display_moe_ep_rank: Optional[int] = None,
+    *,
+    npu_affinity: Optional[Literal["after_init", "after_warmup"]] = None,
 ):
+    allowed_cpus = None
+    if npu_affinity is not None:
+        from sglang.srt.utils import npu_affinity as affinity
+
+        allowed_cpus = affinity.snapshot_allowed_cpus()
+
     # Load plugins so hooks can override Scheduler and its dependencies.
     load_plugins()
     # Foundry CUDA graph persistence (--cuda-graph-persistence) for this rank.
@@ -7908,6 +7918,7 @@ def run_scheduler_process(
         display_tp_rank=display_tp_rank,
         display_dp_rank=display_dp_rank,
         display_moe_ep_rank=display_moe_ep_rank,
+        npu_affinity_managed=npu_affinity is not None,
     )
     parent_process = psutil.Process().parent()
 
@@ -7929,11 +7940,25 @@ def run_scheduler_process(
     scheduler = None
     hit_exception = False
     try:
+        affinity_plan = None
+        if allowed_cpus is not None:
+            affinity_plan = affinity.prepare_npu_affinity(
+                gpu_id,
+                get_device().numa_node,
+                f"tp={tp_rank} pp={pp_rank} dp={dp_rank}",
+                allowed_cpus,
+            )
         scheduler = Scheduler(server_args, port_args)
         get_foundry_adapter().log_init_summary()
 
         # Send initialization info back to the parent process
-        pipe_writer.send(scheduler.get_init_info())
+        init_info = scheduler.get_init_info()
+        if affinity_plan is not None:
+            if npu_affinity == "after_warmup":
+                init_info["npu_affinity_plans"] = [affinity_plan]
+            else:
+                affinity.apply_npu_cpu_affinity(affinity_plan)
+        pipe_writer.send(init_info)
 
         # Ex-joiner: server_args is read-only, so override; the offset must stay.
         if scheduler.server_args.ep_join_mode in ("recover", "scale"):

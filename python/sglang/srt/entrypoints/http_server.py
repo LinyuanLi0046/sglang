@@ -2492,7 +2492,7 @@ async def _send_disaggregation_warmup_requests(
         )
 
 
-def _execute_server_warmup(server_args: ServerArgs):
+def _execute_server_warmup(server_args: ServerArgs, *, defer_ready: bool = False):
     headers = {}
     url = server_args.url()
     if get_serving().api_key:
@@ -2608,7 +2608,8 @@ def _execute_server_warmup(server_args: ServerArgs):
                 verify=ssl_verify,
             )
             assert res.status_code == 200, f"{res.text}"
-            _global_state.tokenizer_manager.server_status = ServerStatus.Up
+            if not defer_ready:
+                _global_state.tokenizer_manager.server_status = ServerStatus.Up
 
         else:
             logger.info(f"Start of pd disaggregation warmup ...")
@@ -2634,9 +2635,14 @@ def _execute_server_warmup(server_args: ServerArgs):
                     get_disagg().disaggregation_mode,
                     failed_status_codes,
                 )
-            _global_state.tokenizer_manager.server_status = (
-                ServerStatus.Up if not failed_status_codes else ServerStatus.UnHealthy
-            )
+            if defer_ready and failed_status_codes:
+                raise RuntimeError(f"PD warmup failed: {failed_status_codes}")
+            if not defer_ready:
+                _global_state.tokenizer_manager.server_status = (
+                    ServerStatus.Up
+                    if not failed_status_codes
+                    else ServerStatus.UnHealthy
+                )
 
     except Exception:
         last_traceback = traceback.format_exc()
@@ -2684,6 +2690,7 @@ def _wait_and_warmup(
     launch_callback: Optional[Callable[[], None]] = None,
     execute_warmup_func: Callable = _execute_server_warmup,
     post_warmup_callback: Optional[Callable[[], None]] = None,
+    finalize_npu_affinity: Optional[Callable[[], None]] = None,
 ):
     if get_model().checkpoint_engine_wait_weights_before_ready:
         _wait_weights_ready()
@@ -2696,10 +2703,12 @@ def _wait_and_warmup(
             get_exec().moe.ep_join_mode,
         )
 
-    if not get_serving().skip_server_warmup and not skip_elastic_joiner_warmup:
-        if not execute_warmup_func(server_args):
-            return
-    else:
+    skip_warmup = get_serving().skip_server_warmup or skip_elastic_joiner_warmup
+    if not skip_warmup and not execute_warmup_func(server_args):
+        return
+    if finalize_npu_affinity is not None:
+        finalize_npu_affinity()
+    if skip_warmup or finalize_npu_affinity is not None:
         _global_state.tokenizer_manager.server_status = ServerStatus.Up
 
     if post_warmup_callback is not None:
@@ -3077,6 +3086,7 @@ def _setup_and_run_http_server(
     execute_warmup_func: Callable = _execute_server_warmup,
     launch_callback: Optional[Callable[[], None]] = None,
     reserved_socket: Optional[socket.socket] = None,
+    finalize_npu_affinity: Optional[Callable[[], None]] = None,
 ):
     """Set up global state, configure middleware, and run uvicorn.
 
@@ -3107,6 +3117,7 @@ def _setup_and_run_http_server(
             server_args=server_args,
             launch_callback=launch_callback,
             execute_warmup_func=execute_warmup_func,
+            finalize_npu_affinity=finalize_npu_affinity,
         )
     else:
         # If it is multi-tokenizer mode, we need to write the arguments to shared memory
@@ -3348,6 +3359,7 @@ def launch_server(
             init_tokenizer_manager_func=init_tokenizer_manager_func,
             run_scheduler_process_func=run_scheduler_process_func,
             run_detokenizer_process_func=run_detokenizer_process_func,
+            defer_npu_affinity=execute_warmup_func is _execute_server_warmup,
         )
 
         if get_parallel().node_rank >= 1:
@@ -3385,6 +3397,10 @@ def launch_server(
                 else:
                     scheduler_init_result.block_until_scheduler_exits()
         else:
+            finalize_npu_affinity = None
+            if getattr(scheduler_init_result, "npu_affinity_plans", None):
+                execute_warmup_func = partial(execute_warmup_func, defer_ready=True)
+                finalize_npu_affinity = scheduler_init_result.finalize_npu_affinity
             _setup_and_run_http_server(
                 server_args,
                 tokenizer_manager,
@@ -3395,6 +3411,7 @@ def launch_server(
                 execute_warmup_func=execute_warmup_func,
                 launch_callback=launch_callback,
                 reserved_socket=reserved_socket,
+                finalize_npu_affinity=finalize_npu_affinity,
             )
     finally:
         if reserved_socket is not None:

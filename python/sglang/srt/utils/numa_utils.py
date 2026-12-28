@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import tempfile
 from contextlib import contextmanager
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Optional
 
@@ -29,7 +30,12 @@ logger = logging.getLogger(__name__)
 
 
 @contextmanager
-def configure_subprocess(server_args: ServerArgs, gpu_id: int):
+def configure_subprocess(server_args: ServerArgs, gpu_id: int, scheduler=None):
+    # The NPU launcher must see the original cpuset. Its late binding replaces
+    # both early numactl and the scheduler's generic TP affinity.
+    if isinstance(scheduler, partial) and scheduler.keywords.get("npu_affinity"):
+        yield
+        return
     if envs.SGLANG_NUMA_BIND_V2.get():
         numa_node = get_numa_node_if_available(server_args, gpu_id)
         if numa_node is not None:

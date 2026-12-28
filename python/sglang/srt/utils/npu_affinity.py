@@ -5,9 +5,7 @@ from __future__ import annotations
 import logging
 import os
 import re
-import shutil
 import subprocess
-import time
 from collections import defaultdict
 from collections.abc import Iterable
 from dataclasses import dataclass
@@ -268,38 +266,6 @@ def prepare_npu_affinity(
     return plan
 
 
-def migrate_npu_pages(pid: int, numa_node: int) -> None:
-    """Best effort for existing host pages only. Pinned pages may stay in place."""
-    executable = shutil.which("migratepages")
-    if executable is None:
-        logger.warning("NPU page migration skipped: migratepages is not installed")
-        return
-    start = time.monotonic()
-    try:
-        result = subprocess.run(
-            [executable, str(pid), "all", str(numa_node)],
-            capture_output=True,
-            text=True,
-            errors="replace",
-            timeout=60,
-            check=False,
-        )
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        logger.warning(
-            "NPU page migration failed pid=%d node=%d: %s", pid, numa_node, exc
-        )
-        return
-    log = logger.info if result.returncode == 0 else logger.warning
-    log(
-        "NPU page migration pid=%d node=%d exit_code=%d elapsed=%.2fs output=%s",
-        pid,
-        numa_node,
-        result.returncode,
-        time.monotonic() - start,
-        (result.stdout + result.stderr).strip()[:2000] or "none",
-    )
-
-
 def _bind_thread(pid: int, tid: int, target: set[int], debug: bool) -> bool:
     os.sched_setaffinity(tid, target)
     actual = os.sched_getaffinity(tid)
@@ -373,8 +339,6 @@ def apply_npu_cpu_affinity(plan: NpuAffinityPlan) -> None:
         failed,
         mismatched,
     )
-    if success and envs.SGLANG_NPU_MIGRATE_PAGES.get():
-        migrate_npu_pages(pid, assignment.numa_node)
 
 
 def finalize_npu_affinity(plans: list[NpuAffinityPlan]) -> None:

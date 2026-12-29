@@ -119,6 +119,8 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
     the parent's capture() / backend contract is satisfied.
     """
 
+    _welm_history: Optional[NgramEmbeddingInfo] = None
+
     def __init__(
         self,
         eagle_worker: EagleDraftWorker,
@@ -176,6 +178,9 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
         self.captured_req_width = resolve_num_tokens_per_req(phase="draft_decode")
         self.max_bs = max(self.capture_bs)
         self.max_num_token = self.max_bs * self.captured_req_width
+        if getattr(eagle_worker, "is_welm_nextn", False):
+            ngram = model_runner.ngram_embedding_manager
+            self._welm_history = ngram.create_welm_draft_history(self.max_bs)
 
         # Attention backend init
         self.draft_attn_backend.init_cuda_graph_state(self.max_bs, self.max_num_token)
@@ -567,15 +572,12 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
             ),
         )
         if self.require_mlp_tp_gather and getattr(
-            getattr(self.model_runner.model, "model", None), "is_nextn_model", False
+            self.eagle_worker, "is_welm_nextn", False
         ):
             # WeLM needs each DP slice, but the graph already padded the inputs.
             forward_batch.global_num_tokens_padded_cpu = global_num_tokens_cpu
-        history = getattr(self.model_runner, "ngram_embedding_manager", None)
-        if history is not None and history.use_welm_token_table_kernels:
-            forward_batch.ngram_embedding_info = NgramEmbeddingInfo.create(
-                history.table, num_seqs, self.device
-            )
+        if self._welm_history is not None:
+            forward_batch.ngram_embedding_info = self._welm_history
             # Draft inputs come from topk_index. Reuse the spare input_ids
             # buffer for the per-request bonus across graph replays.
             spec_info.bonus_tokens = buffers.input_ids[:num_seqs]
@@ -748,8 +750,7 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
             forward_batch.positions,
             forward_batch.req_pool_indices,
         ]
-        history = getattr(self.model_runner, "ngram_embedding_manager", None)
-        if history is not None and history.use_welm_token_table_kernels:
+        if self._welm_history is not None:
             copy_dsts.append(buffers.input_ids[:raw_bs])
             copy_srcs.append(forward_batch.spec_info.bonus_tokens)
         if not _topk_in_place(forward_batch.spec_info, buffers):

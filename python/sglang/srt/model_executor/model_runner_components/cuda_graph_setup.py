@@ -579,10 +579,7 @@ def capture_prefill_graph(
     # Draft models skip here during __init__; the eagle worker calls
     # this method explicitly (force_for_draft_worker=True) after
     # init_lm_head so graphs capture the final embedding weights.
-    if model_runner.is_draft_worker and (
-        not force_for_draft_worker
-        or not getattr(model_runner.model, "supports_prefill_cuda_graph", True)
-    ):
+    if model_runner.is_draft_worker and not force_for_draft_worker:
         return result(None)
 
     if model_runner.is_draft_worker and get_parallel().enable_prefill_cp:

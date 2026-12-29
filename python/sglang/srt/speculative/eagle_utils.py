@@ -41,7 +41,6 @@ from sglang.srt.speculative.sharded_verify import (
     sharded_target_tokens,
     spec_allows_vocab_shards,
 )
-from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.utils import (
     is_cpu,
     is_cuda,
@@ -1342,11 +1341,7 @@ def eagle_prepare_for_decode(batch: ScheduleBatch):
     if batch.seq_lens_cpu is None:
         batch.max_seq_len_host = int(cur_kv_lens_cpu.max())
 
-    if (
-        _is_npu
-        and batch.spec_algorithm is SpeculativeAlgorithm.EAGLE
-        and "WeLMV4MoeForCausalLM" in (batch.model_config.hf_config.architectures or ())
-    ):
+    if _is_npu:
         # Only page growth needs device lengths. A pageable H2D can stall the
         # scheduler behind the previous forward even with non_blocking=True.
         cur_kv_lens, nxt_kv_lens = cur_kv_lens_cpu, nxt_kv_lens_cpu

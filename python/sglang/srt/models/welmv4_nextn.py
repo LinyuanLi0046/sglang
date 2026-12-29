@@ -8,7 +8,6 @@ from torch import nn
 from sglang.srt.configs.model_config import get_welmv4_layerwise_sliding_windows
 from sglang.srt.layers.layernorm import RMSNorm
 from sglang.srt.layers.utils.common import add_prefix
-from sglang.srt.model_executor.forward_batch_info import build_welm_layer_row_metadata
 from sglang.srt.models.welmv4 import (
     WelmDecoderLayer,
     WelmLogitsProcessor,
@@ -41,12 +40,13 @@ def _draft_weights(weights, layer_id):
 
 
 class WelmNextNModel(WelmModel):
-    is_nextn_model = True
-
     def __init__(self, config, quant_config, prefix):
         from sglang.kernels.welm_kernels_npu.norm import WelmV4FusedRMSNorm
 
         nn.Module.__init__(self)
+        self.is_nextn_model = True
+        self.capture_mtp = True
+        self.mtp_source = None
         self._init_parallel(config)
         self.enable_weight_prefetch = False
         self.prefill_overlap = self.welm_megamoe = None
@@ -75,28 +75,19 @@ class WelmNextNModel(WelmModel):
     def norm(self):
         return self.shared_head.norm
 
-    def prepare_draft_inputs(
-        self, ids, positions, batch, input_embeds, rows, prefill_graph
-    ):
+    def prepare_draft_inputs(self, ids, positions, batch, input_embeds, prefill_graph):
         mode = batch.forward_mode
         spec = batch.spec_info
         previous = spec.hidden_states
-        tail = select = None
-        if mode.is_draft_extend_v2() or (
-            mode.is_idle() and getattr(spec, "select_index", None) is not None
-        ):
+        tail = None
+        select = getattr(spec, "select_index", None)
+        if select is not None:
             # Verification wrote the entire chain. Only the last accepted
             # query seeds the next chain, with one row per request.
-            select = spec.select_index
             if select.numel() < batch.batch_size:
                 # Eager attention-DP pads lengths and hidden states to the
                 # largest replica. Dummy queries gather a safe in-bounds row.
                 select = F.pad(select, (0, batch.batch_size - select.numel()))
-            if batch.welm_draft_widths is None:
-                width = spec.num_tokens_per_req
-                rows = build_welm_layer_row_metadata(
-                    [n // width for n in rows.normal.full_rows_cpu]
-                )
         elif mode.is_decode():
             # Iterative proposals read a frozen target prefix. The worker
             # increments positions for ordinary EAGLE drafts, not for NextN.
@@ -104,8 +95,13 @@ class WelmNextNModel(WelmModel):
         elif prefill_graph is not None:
             # Replay already supplies one query, token and hidden row per request.
             tail = batch.extend_start_loc
-        elif rows.can_trim:
-            tail = select = batch.extend_seq_lens.cumsum(0) - 1
+        elif batch.welm_row_metadata.can_trim:
+            if spec.input_ids is not None:
+                ids = spec.input_ids
+                positions = batch.seq_lens[: ids.shape[0]] - 1
+                tail = batch.extend_start_loc
+            else:
+                tail = select = batch.extend_seq_lens.cumsum(0) - 1
 
         if select is not None:
             ids = ids.index_select(0, select)
@@ -115,23 +111,23 @@ class WelmNextNModel(WelmModel):
             # Target Mirror prefill already returns one hidden row per prompt.
             if previous.shape[0] != select.numel():
                 previous = previous.index_select(0, select)
-        hidden = self.embed(
-            ids, batch, input_embeds, selected=select is not None or tail is not None
-        )
+        # Shifted input follows its query position: L-1 on the first extend,
+        # L+accepted-1 after verify. Reuse the selected RoPE positions.
+        columns = positions if select is not None or tail is not None else None
+        hidden = self.embed(ids, batch, input_embeds, columns=columns)
         if (read_done := getattr(batch, "welm_read_done", None)) is not None:
             read_done()
         if hidden.shape[0]:
             hidden = self.eh_proj(
                 torch.cat((self.enorm(hidden), self.hnorm(previous)), dim=-1)
             )
-        return hidden, positions, rows, tail
+        return hidden, positions, tail
 
 
 class WeLMV4MoeForCausalLMNextN(WeLMV4MoeForCausalLM):
-    select_before_draft_extend = True
-
     def __init__(self, config, quant_config=None, prefix=""):
         nn.Module.__init__(self)
+        self.is_welm_nextn = True
         self.config = config
         self.model = WelmNextNModel(config, quant_config, add_prefix("model", prefix))
         self.lm_head = None

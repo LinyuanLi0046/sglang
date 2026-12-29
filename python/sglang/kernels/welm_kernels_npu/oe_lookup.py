@@ -232,7 +232,6 @@ def _welm_oe_lookup_kernel(
     columns,
     prev1,
     prev2,
-    accept_lens,
     weight0,
     weight1,
     weight2,
@@ -281,10 +280,6 @@ def _welm_oe_lookup_kernel(
             history_row = tl.load(requests + request, mask=row_mask, other=0)
             column = tl.load(columns + request, mask=row_mask, other=0).to(tl.int32)
             position = column + COLUMN_SHIFT + offset
-            if accept_lens is not None:
-                position += tl.load(accept_lens + request, mask=row_mask, other=0).to(
-                    tl.int32
-                )
             history_base = history_row.to(tl.int64) * CONTEXT + position
             current = tl.load(tokens + row, mask=row_mask, other=0).to(tl.uint32)
             previous1 = _welm_oe_previous(
@@ -361,7 +356,6 @@ def _launch_lookup(
     width=1,
     column_shift=0,
     predecessors=(None, None),
-    accept_lens=None,
     vocab_size=0,
     oe_vocab_sizes=(1, 1, 1, 1),
     block_rows=None,
@@ -389,7 +383,6 @@ def _launch_lookup(
         requests,
         columns,
         *predecessors,
-        accept_lens,
         *tables,
         output,
         ROWS=rows,
@@ -428,7 +421,6 @@ def welm_oe_hash_lookup_npu(
     width=1,
     column_shift=0,
     predecessors=(None, None),
-    accept_lens=None,
 ):
     """Fuse decode or fixed-width MTP chain hashing with the four OE lookups."""
     vocab_sizes = _validate_welmv4_oe_vocab_sizes(oe_vocab_sizes)
@@ -446,7 +438,6 @@ def welm_oe_hash_lookup_npu(
         width=width,
         column_shift=column_shift,
         predecessors=predecessors,
-        accept_lens=accept_lens,
         vocab_size=vocab_size,
         oe_vocab_sizes=vocab_sizes,
         block_rows=block_rows,

@@ -178,6 +178,17 @@ class NgramEmbeddingManager:
             batch_size=forward_batch.batch_size,
         )
 
+    def create_welm_draft_history(self, bs: int, *, snapshot: bool = False):
+        if not self.use_welm_token_table_kernels:
+            return None
+        from sglang.srt.model_executor.forward_batch_info import NgramEmbeddingInfo
+
+        info = NgramEmbeddingInfo.create(self.table, bs, self.table.device)
+        if snapshot:
+            # Only the final graph can release WAR before replay.
+            info.draft_predecessors = self.table.new_empty((2, bs)).unbind()
+        return info
+
     def prepare_welm_mtp(
         self, forward_batch: ForwardBatch, num_prefill_rows: int = 0
     ) -> None:

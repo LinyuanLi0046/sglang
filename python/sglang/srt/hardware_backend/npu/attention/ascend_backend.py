@@ -687,13 +687,7 @@ class AscendAttnBackend(AttentionBackend):
         self.attn_cp_size = get_parallel().attn_cp_size
 
     def shared_read_ends(self, fm: ForwardMode) -> SharedReadEnds:
-        # PP can draft the next chain after extend. Check outside draft capture,
-        # where the worker's PP context temporarily reports a single stage.
-        if (
-            self.welm_nextn_read_enabled
-            and fm.is_draft_extend_v2()
-            and get_parallel().pp_size == 1
-        ):
+        if self.welm_nextn_read_enabled and fm.is_draft_extend_v2():
             return SharedReadEnds.PRE_REPLAY
         if self.use_flash_attn and fm.is_decode():
             if not self.welm_shared_read_enabled:
@@ -5330,23 +5324,20 @@ class AscendAttnMultiStepDraftBackend:
         frozen = "WeLMV4MoeForCausalLMNextN" in (
             getattr(model_runner.model_config.hf_config, "architectures", None) or ()
         )
-        self._metadata_backends = [
-            self.backend_cls(model_runner, speculative_step_id=step_id)
-            for step_id in range(1 if frozen else speculative_num_steps)
-        ]
-        self.attn_backends = self._metadata_backends
+        self._num_backends = 1 if frozen else speculative_num_steps
+        self.attn_backends = []
+        for step_id in range(self._num_backends):
+            self.attn_backends.append(
+                self.backend_cls(model_runner, speculative_step_id=step_id)
+            )
+        self.needs_cpu_seq_lens = any(b.needs_cpu_seq_lens for b in self.attn_backends)
         if frozen:
-            self.attn_backends = self._metadata_backends * speculative_num_steps
-        self.needs_cpu_seq_lens = any(
-            b.needs_cpu_seq_lens for b in self._metadata_backends
-        )
+            self.attn_backends *= speculative_num_steps
 
     def common_template(self, forward_batch: ForwardBatch, call_fn: int):
         assert forward_batch.spec_info is not None
 
-        for i in range(
-            min(self.speculative_num_steps - 1, len(self._metadata_backends))
-        ):
+        for i in range(min(self.speculative_num_steps - 1, self._num_backends)):
             call_fn(i, forward_batch)
 
     def init_forward_metadata_out_graph(
@@ -5383,5 +5374,5 @@ class AscendAttnMultiStepDraftBackend:
         self.common_template(forward_batch, call_fn)
 
     def init_cuda_graph_state(self, max_bs, max_num_tokens):
-        for backend in self._metadata_backends:
-            backend.init_cuda_graph_state(max_bs, max_num_tokens)
+        for i in range(self._num_backends):
+            self.attn_backends[i].init_cuda_graph_state(max_bs, max_num_tokens)

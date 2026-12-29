@@ -355,7 +355,6 @@ class EagerRunner(BaseRunner):
             and forward_batch.spec_info is not None
             and forward_batch.spec_info.spec_input_type
             == SpecInputType.EAGLE_DRAFT_EXTEND
-            and get_parallel().pp_size == 1
             and (
                 forward_batch.forward_mode.is_draft_extend_v2()
                 or envs.SGLANG_ENABLE_PREFILL_WAR_READ_DONE.get()

@@ -414,7 +414,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         self.engine = get_mooncake_transfer_engine()
 
     def _get_welm_kv_heads(self) -> Optional[int]:
-        """Head count shared by all KV pools eligible for replica selection."""
+        """Head count shared by Full and SWA when both can use replica selection."""
         if not (
             self.attn_cp_size == self.pp_size == 1
             and self.transfer_backend == "mooncake"
@@ -428,17 +428,22 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         ):
             return None
 
-        # Bundled NextN is either one appended Full K/V pair or a second
-        # SWA component. Never drop replica senders for an incomplete layout.
+        # A bundled NextN either adds a Full K/V pair or shares the target
+        # window's page indices. Only the latter registers a static sub-pool.
         kv = self.kv_args
         algo = get_spec().speculative_algorithm
-        if algo == "EAGLE":
-            if (kv.num_draft_entries, kv.state_types) not in (
-                (0, [StateType.SWA, StateType.SWA]),
-                (2, [StateType.SWA]),
+        if algo == "EAGLE" and not kv.num_draft_entries:
+            from sglang.srt.mem_cache.base_swa_memory_pool import BaseSWAKVPool
+
+            if (
+                set(kv.state_types) != {StateType.SWA}
+                or set(kv.state_sub_pools) != {BaseSWAKVPool.WINDOW_SUB_POOL}
             ):
                 return None
-        elif algo is not None or kv.state_types != [StateType.SWA]:
+        elif kv.state_types != [StateType.SWA] or (algo, kv.num_draft_entries) not in (
+            (None, 0),
+            ("EAGLE", 2),
+        ):
             return None
 
         model = process_model_config()
@@ -491,11 +496,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             and len(kv.kv_data_ptrs) == len(info.dst_kv_ptrs)
             and kv.kv_item_lens == info.dst_kv_item_lens
             and kv.kv_layer_ids == info.dst_kv_layer_ids
-            and len(kv.state_data_ptrs) == len(info.dst_state_data_ptrs)
-            and all(
-                len(src) == len(dst)
-                for src, dst in zip(kv.state_data_ptrs, info.dst_state_data_ptrs)
-            )
+            and [len(group) for group in kv.state_data_ptrs]
+            == [len(group) for group in info.dst_state_data_ptrs]
             and kv.state_item_lens == info.dst_state_item_lens
             and kv.state_layer_ids == info.dst_state_layer_ids
         )

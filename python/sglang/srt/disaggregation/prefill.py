@@ -213,7 +213,6 @@ def _rows_on_host(payload):
     if isinstance(payload, list):
         return [_rows_on_host(part) for part in payload]
     if isinstance(payload, _DeviceRows):
-        # Target and draft SWA entries may share this request's page list.
         if payload.host is None:
             payload.host = async_d2h(payload.ids).numpy()
         return payload.host

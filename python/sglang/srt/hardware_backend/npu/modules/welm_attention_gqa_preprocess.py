@@ -303,6 +303,16 @@ def prepare_prefill_tail(
     return hidden, residual, tails, q
 
 
+def _store_mirror_kv(attention, positions, mirror_kv, raw_kv):
+    # NextN has no in-model consumer. Finish its write before the Prompt
+    # graph can exit at prepare_prefill_tail, even on the unfused path.
+    if attention.mtp_cache is None:
+        mirror_kv[attention.layer_id] = raw_kv
+    elif raw_kv is not None:
+        draft, cache = attention.mtp_cache
+        write_mirror_kv(draft, positions, raw_kv, cache)
+
+
 def _forward_fallback_npu(
     attention: "WelmAttention",
     positions: torch.Tensor,
@@ -324,7 +334,7 @@ def _forward_fallback_npu(
         q, k, v, raw_k, raw_v = packed.split(
             [attention.q_size] + [attention.kv_size] * 4, -1
         )
-        mirror_kv[attention.layer_id] = (raw_k, raw_v)
+        _store_mirror_kv(attention, positions, mirror_kv, (raw_k, raw_v))
 
     if attention.q_norm is not None:
         q = attention.q_norm(
@@ -420,7 +430,7 @@ def _forward_static_decode_npu(
         float(attention.k_norm.eps),
     )
     if has_mirror:
-        mirror_kv[attention.layer_id] = (raw_k, raw_v)
+        _store_mirror_kv(attention, positions, mirror_kv, (raw_k, raw_v))
     return q, k, v, True
 
 
@@ -637,7 +647,8 @@ def _run_fused_qkv(attention, positions, hidden, batch, mirror_kv, buffers, plan
             )
     if has_mirror:
         # None marks a completed cache write for this pair only.
-        mirror_kv[attention.layer_id] = (mirror_k, mirror_v) if target is None else None
+        raw_kv = (mirror_k, mirror_v) if target is None else None
+        _store_mirror_kv(attention, positions, mirror_kv, raw_kv)
     return (q, k, v, True), gate_input
 
 

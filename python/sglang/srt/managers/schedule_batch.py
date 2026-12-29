@@ -593,6 +593,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
     global_num_tokens_for_logprob: Optional[List[int]] = None
     # WeLM Mirror trim decisions from MLP sync, before padding changes the batch.
     welm_mirror_num_requests: Optional[List[int]] = None
+    welm_draft_widths: Optional[List[int]] = None
     welm_dp_prefill_tokens: int = 0
     # The draft model can use a different MoE A2A backend than the target.
     draft_global_num_tokens: Optional[List[int]] = None

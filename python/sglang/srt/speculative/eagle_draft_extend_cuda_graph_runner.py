@@ -24,6 +24,7 @@ from sglang.srt.managers.overlap_utils import spec_relay_bypass_enabled
 from sglang.srt.model_executor.forward_batch_info import (
     ForwardBatch,
     NgramEmbeddingInfo,
+    build_welm_layer_row_metadata,
 )
 from sglang.srt.model_executor.forward_context import ForwardContext, forward_context
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
@@ -163,15 +164,11 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
         self.max_bs = max(self.capture_bs)
         self.max_num_token = self.max_bs * self.captured_req_width
 
-        history = getattr(model_runner, "ngram_embedding_manager", None)
-        if history is not None and history.use_welm_token_table_kernels:
-            self._welm_history = NgramEmbeddingInfo.create(
-                history.table,
+        if getattr(eagle_worker, "is_welm_nextn", False):
+            ngram = model_runner.ngram_embedding_manager
+            self._welm_history = ngram.create_welm_draft_history(
                 self.max_bs,
-                self.device,
-                snapshot_predecessors=getattr(
-                    self.attn_backend, "welm_nextn_read_enabled", False
-                ),
+                snapshot=getattr(self.attn_backend, "welm_nextn_read_enabled", False),
             )
 
         self.draft_extend_attn_backend.init_cuda_graph_state(
@@ -538,6 +535,11 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
             capture_hidden_mode=CaptureHiddenMode.LAST,
         )
         forward_batch.ngram_embedding_info = self._welm_history
+        if getattr(self.eagle_worker, "is_welm_nextn", False):
+            # Capture calls the model directly. NextN has already selected B rows.
+            forward_batch.welm_row_metadata = build_welm_layer_row_metadata(
+                [bs] * self.attn_dp_size
+            )
         self.model_runner.runner_ids.bind_runner_slots(forward_batch)
 
         if self.buffers.dsa_seed_topk_capture is not None:

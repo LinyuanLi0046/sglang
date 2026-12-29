@@ -15,10 +15,7 @@ from sglang.srt.hardware_backend.npu.modules.welm_attention_gqa_preprocess impor
     write_mirror_kv,
 )
 from sglang.srt.layers.attention.base_attn_backend import SharedReadEnds
-from sglang.srt.model_executor.forward_batch_info import (
-    NgramEmbeddingInfo,
-    build_welm_layer_row_metadata,
-)
+from sglang.srt.model_executor.forward_batch_info import build_welm_layer_row_metadata
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
 from sglang.srt.model_executor.runner.shape_key import ShapeKey
 from sglang.srt.model_executor.runner_backend_utils.hicache_graph_events import (
@@ -52,6 +49,7 @@ class WelmPrefillGraphAdapter:
         self.runner = runner
         self.model = runner.layer_model
         self.nextn = self.model.is_nextn_model
+        self.mirror_label = "welm:nextn" if self.nextn else "welm:mirror"
         self.dp_size = self.model.parallel.attn_dp_size
         self.attn = runner.model_runner.attn_backend
         self.mixed_chunk = get_schedule().enable_mixed_chunk
@@ -73,14 +71,8 @@ class WelmPrefillGraphAdapter:
                     self.attn.welm_nextn_read_enabled
                     and envs.SGLANG_ENABLE_PREFILL_WAR_READ_DONE.get()
                 )
-                self.history = None
-                if self.model.oe_vocab_sizes:
-                    self.history = NgramEmbeddingInfo.create(
-                        runner.model_runner.ngram_embedding_manager.table,
-                        b,
-                        runner.device,
-                        snapshot_predecessors=self.read_done,
-                    )
+                oe = runner.model_runner.ngram_embedding_manager
+                self.history = oe.create_welm_draft_history(b, snapshot=self.read_done)
                 self.mirror_cu = self.storage.cu_seqlens_q
                 self.mirror_used = self.storage.seqused_q
             else:
@@ -158,30 +150,25 @@ class WelmPrefillGraphAdapter:
             else self._real_bs(batch)
         )
         size = self.runner._pad_to_bucket(b, self.buckets)
-        if self.nextn:
-            return (ShapeKey(size, "welm:nextn"),)
-        return ShapeKey(t, "welm:prompt"), ShapeKey(size, "welm:mirror")
+        mirror = ShapeKey(size, self.mirror_label)
+        return (mirror,) if self.nextn else (ShapeKey(t, "welm:prompt"), mirror)
 
     def can_run(self, batch):
         n = batch.input_ids.numel()
-        if self.nextn:
-            # Only the first, already trimmed Extend. A missed steady-state
-            # Draft Extend graph must fall through to its own eager path.
-            spec = batch.spec_info
-            if (
-                batch.forward_mode not in (ForwardMode.EXTEND, ForwardMode.MIXED)
-                or spec is None
-                or spec.spec_input_type != SpecInputType.EAGLE_DRAFT_EXTEND
-                or spec.num_tokens_per_req != 1
-                or spec.select_index is not None
-            ):
-                return False
+        # A missed steady-state Draft Extend graph must fall through to eager.
+        if self.nextn and (
+            batch.forward_mode not in (ForwardMode.EXTEND, ForwardMode.MIXED)
+            or batch.spec_info is None
+            or batch.spec_info.spec_input_type != SpecInputType.EAGLE_DRAFT_EXTEND
+            or batch.spec_info.num_tokens_per_req != 1
+            or batch.spec_info.select_index is not None
+        ):
+            return False
         if (
             n > self.runner.max_num_tokens
             or (
                 batch.capture_hidden_mode not in (None, CaptureHiddenMode.NULL)
-                and self.model.mtp_source is None
-                and not self.nextn
+                and not self.model.capture_mtp
             )
             or batch.return_hidden_states_before_norm
         ):
@@ -319,8 +306,7 @@ class WelmPrefillGraphAdapter:
     def _capture_one(self, size, *, mirror):
         runner = self.runner
         fb, _ = runner.capture_prepare(size)
-        label = "welm:mirror" if mirror else "welm:prompt"
-        key = ShapeKey(size, "welm:nextn" if self.nextn else label)
+        key = ShapeKey(size, self.mirror_label if mirror else "welm:prompt")
         md = self.metadata[key] = self._view(size, mirror)
         b = size if mirror else self.buckets[-1]
         fb.batch_size = b
@@ -347,7 +333,7 @@ class WelmPrefillGraphAdapter:
         fb.extend_seq_lens.copy_(fb.seq_lens)
         fb.extend_prefix_lens.zero_()
         fb.extend_start_loc.copy_(torch.tensor(starts, device="cpu"))
-        fb.req_pool_indices.fill_(-1)
+        fb.req_pool_indices.fill_(0 if self.nextn else -1)
         fb.out_cache_loc.fill_(-1)
         fb.input_ids.zero_()
         fb.positions.zero_()
@@ -358,7 +344,6 @@ class WelmPrefillGraphAdapter:
         )
         if self.nextn:
             self.nextn_batches[size] = fb
-            fb.req_pool_indices.zero_()
             fb.next_token_logits_buffer = runner._next_token_logits_buffer(b)
             fb.ngram_embedding_info = self.history
             self.attn._update_flash_attn_decode_metadata(
@@ -399,16 +384,15 @@ class WelmPrefillGraphAdapter:
         runner.backend.capture_one(key, run_once, capture_inputs=fb)
 
     def load_nextn_batch(self, batch):
-        """Stage only the last rotated token and the Target Mirror row."""
+        """Stage one shifted token and one Target Mirror row per request."""
         wait_for_layer_loads(self.runner.model_runner.token_to_kv_pool)
         (key,) = self._keys(None, batch)
         fb = self.nextn_batches[key.size]
         b = self._real_bs(batch)
         self.runner.raw_bs = self.runner.raw_num_tokens = b
         fb.spec_info.hidden_states[:b].copy_(batch.spec_info.hidden_states)
-        tail = batch.extend_seq_lens[:b].cumsum(0) - 1
-        torch.index_select(batch.input_ids, 0, tail, out=fb.input_ids[:b])
-        torch.index_select(batch.positions, 0, tail, out=fb.positions[:b])
+        fb.input_ids[:b].copy_(batch.spec_info.input_ids)
+        torch.sub(batch.seq_lens[:b], 1, out=fb.positions[:b])
         fb.seq_lens[:b].copy_(batch.seq_lens[:b])
         fb.req_pool_indices[:b].copy_(batch.req_pool_indices[:b])
         if b < key.size:

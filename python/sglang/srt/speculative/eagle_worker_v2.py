@@ -1673,6 +1673,28 @@ class EAGLEWorkerV2(BaseSpecWorker):
         self.plan_stream, self.plan_stream_ctx = get_plan_stream(self.device)
 
     @property
+    def draft_window_reaches(self) -> dict[str, int]:
+        if not _is_npu or self._draft_worker is None:
+            return {}
+        runner = self._draft_worker.draft_runner
+        if (
+            "WeLMV4MoeForCausalLMNextN"
+            not in (runner.model_config.hf_config.architectures or ())
+            or runner.sliding_window_size is None
+            or (self.speculative_num_steps <= 1 and self.adaptive_controller is None)
+        ):
+            return {}
+        # A frozen-prefix proposal queries L-1, so the left window starts
+        # one token earlier than a target decode querying L.
+        from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
+
+        router = runner.token_to_kv_pool.layer_router
+        if not router.routes_to(IdSpaceKind.SLIDING_WINDOW):
+            return {}
+        name = router.storage_name(IdSpaceKind.SLIDING_WINDOW)
+        return {name: runner.sliding_window_size + 1}
+
+    @property
     def last_shared_read_runner(self):
         # Per the base contract: the step's last shared-buffer-reading phase is
         # draft_extend when this rank owns the draft. Non-last PP ranks execute

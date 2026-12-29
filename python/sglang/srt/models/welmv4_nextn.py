@@ -75,12 +75,16 @@ class WelmNextNModel(WelmModel):
     def norm(self):
         return self.shared_head.norm
 
-    def prepare_draft_inputs(self, ids, positions, batch, input_embeds, rows):
+    def prepare_draft_inputs(
+        self, ids, positions, batch, input_embeds, rows, prefill_graph
+    ):
         mode = batch.forward_mode
         spec = batch.spec_info
         previous = spec.hidden_states
         tail = select = None
-        if mode.is_draft_extend_v2():
+        if mode.is_draft_extend_v2() or (
+            mode.is_idle() and getattr(spec, "select_index", None) is not None
+        ):
             # Verification wrote the entire chain. Only the last accepted
             # query seeds the next chain, with one row per request.
             select = spec.select_index
@@ -88,17 +92,20 @@ class WelmNextNModel(WelmModel):
                 # Eager attention-DP pads lengths and hidden states to the
                 # largest replica. Dummy queries gather a safe in-bounds row.
                 select = F.pad(select, (0, batch.batch_size - select.numel()))
-            width = spec.num_tokens_per_req
-            rows = build_welm_layer_row_metadata(
-                [n // width for n in rows.normal.full_rows_cpu]
-            )
+            if batch.welm_draft_widths is None:
+                width = spec.num_tokens_per_req
+                rows = build_welm_layer_row_metadata(
+                    [n // width for n in rows.normal.full_rows_cpu]
+                )
         elif mode.is_decode():
             # Iterative proposals read a frozen target prefix. The worker
             # increments positions for ordinary EAGLE drafts, not for NextN.
             positions = (batch.seq_lens.to(torch.int64) - 1).clamp_min_(0)
+        elif prefill_graph is not None:
+            # Replay already supplies one query, token and hidden row per request.
+            tail = batch.extend_start_loc
         elif rows.can_trim:
             tail = select = batch.extend_seq_lens.cumsum(0) - 1
-            previous = getattr(batch, "hidden_states_backup", previous)
 
         if select is not None:
             ids = ids.index_select(0, select)
@@ -108,7 +115,11 @@ class WelmNextNModel(WelmModel):
             # Target Mirror prefill already returns one hidden row per prompt.
             if previous.shape[0] != select.numel():
                 previous = previous.index_select(0, select)
-        hidden = self.embed(ids, batch, input_embeds, selected=select is not None)
+        hidden = self.embed(
+            ids, batch, input_embeds, selected=select is not None or tail is not None
+        )
+        if (read_done := getattr(batch, "welm_read_done", None)) is not None:
+            read_done()
         if hidden.shape[0]:
             hidden = self.eh_proj(
                 torch.cat((self.enorm(hidden), self.hnorm(previous)), dim=-1)
@@ -117,7 +128,6 @@ class WelmNextNModel(WelmModel):
 
 
 class WeLMV4MoeForCausalLMNextN(WeLMV4MoeForCausalLM):
-    supports_prefill_cuda_graph = False
     select_before_draft_extend = True
 
     def __init__(self, config, quant_config=None, prefix=""):

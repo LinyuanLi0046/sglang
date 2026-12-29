@@ -566,6 +566,11 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
                 spec_info.capture_hidden_mode if spec_info else CaptureHiddenMode.NULL
             ),
         )
+        if self.require_mlp_tp_gather and getattr(
+            getattr(self.model_runner.model, "model", None), "is_nextn_model", False
+        ):
+            # WeLM needs each DP slice, but the graph already padded the inputs.
+            forward_batch.global_num_tokens_padded_cpu = global_num_tokens_cpu
         history = getattr(self.model_runner, "ngram_embedding_manager", None)
         if history is not None and history.use_welm_token_table_kernels:
             forward_batch.ngram_embedding_info = NgramEmbeddingInfo.create(

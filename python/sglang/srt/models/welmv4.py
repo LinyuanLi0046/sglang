@@ -1277,7 +1277,7 @@ class WelmModel(nn.Module):
         )
 
     def supports_mirror_prefill(self, runner):
-        """Whether this runner supports WeLM two-graph prefill."""
+        """Whether this runner supports WeLM prefill body capture."""
         p = self.parallel
         moe_backend = get_moe_a2a_backend()
         return (
@@ -1286,8 +1286,11 @@ class WelmModel(nn.Module):
             and runner.dtype == torch.bfloat16
             and runner.kv_cache_dtype == torch.bfloat16
             and p.pp_size == p.attn_cp_size == p.attn_dcp_size == 1
-            and (runner.spec_algorithm.is_none() or self.mtp_source is not None)
-            and not self.is_nextn_model
+            and (
+                runner.spec_algorithm.is_none()
+                or self.mtp_source is not None
+                or self.is_nextn_model
+            )
             and (moe_backend.is_none() or moe_backend.is_ascend_ops())
             and runner.lora_manager is None
             and not runner.server_args.enable_two_batch_overlap
@@ -1533,7 +1536,7 @@ class WelmModel(nn.Module):
             layers = self.layers[self.first_tail_layer :]
         elif self.is_nextn_model:
             hidden, positions, row_metadata, tail = self.prepare_draft_inputs(
-                ids, positions, forward_batch, input_embeds, row_metadata
+                ids, positions, forward_batch, input_embeds, row_metadata, prefill_graph
             )
             residual = mirror_kv = None
             layers = self.layers

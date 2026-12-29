@@ -414,10 +414,9 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         self.engine = get_mooncake_transfer_engine()
 
     def _get_welm_kv_heads(self) -> Optional[int]:
-        """Head count shared by Full and SWA when both can use replica selection."""
+        """Head count shared by all KV pools eligible for replica selection."""
         if not (
             self.attn_cp_size == self.pp_size == 1
-            and self.kv_args.state_types == [StateType.SWA]
             and self.transfer_backend == "mooncake"
             and get_device().device == "npu"
             and envs.SGLANG_MOONCAKE_TRANSFER_ENGINE.get() == "te"
@@ -426,8 +425,20 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             and "MC_FORCE_TCP" not in os.environ
             and not self.enable_staging
             and not get_memory().enable_unified_memory
-            and get_spec().speculative_algorithm is None
         ):
+            return None
+
+        # Bundled NextN is either one appended Full K/V pair or a second
+        # SWA component. Never drop replica senders for an incomplete layout.
+        kv = self.kv_args
+        algo = get_spec().speculative_algorithm
+        if algo == "EAGLE":
+            if (kv.num_draft_entries, kv.state_types) not in (
+                (0, [StateType.SWA, StateType.SWA]),
+                (2, [StateType.SWA]),
+            ):
+                return None
+        elif algo is not None or kv.state_types != [StateType.SWA]:
             return None
 
         model = process_model_config()
@@ -455,7 +466,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         info.required_prefill_response_num = len(info.real_tp_ranks)
 
     def _can_send_welm_whole_pages(self, info: KVArgsRegisterInfo) -> bool:
-        """Check both KV pools once when importing a decode peer."""
+        """Check every KV pool once when importing a decode peer."""
         if self._welm_kv_heads is None:
             return False
 
@@ -480,8 +491,11 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             and len(kv.kv_data_ptrs) == len(info.dst_kv_ptrs)
             and kv.kv_item_lens == info.dst_kv_item_lens
             and kv.kv_layer_ids == info.dst_kv_layer_ids
-            and len(info.dst_state_data_ptrs) == 1
-            and len(kv.state_data_ptrs[0]) == len(info.dst_state_data_ptrs[0])
+            and len(kv.state_data_ptrs) == len(info.dst_state_data_ptrs)
+            and all(
+                len(src) == len(dst)
+                for src, dst in zip(kv.state_data_ptrs, info.dst_state_data_ptrs)
+            )
             and kv.state_item_lens == info.dst_state_item_lens
             and kv.state_layer_ids == info.dst_state_layer_ids
         )

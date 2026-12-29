@@ -939,6 +939,8 @@ def _static_state_entries(
         MiniMaxSparseKVPool,
     )
     from sglang.srt.mem_cache.qsa_kv_pool import QSATokenToKVPool
+    from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
+    from sglang.srt.runtime_context import process_model_config
 
     entries: List[Tuple[Any, Region, Any]] = []
     types: List[Any] = []
@@ -1038,6 +1040,36 @@ def _static_state_entries(
                 # with window state keeps a window pool of its own.
                 view=lambda: token_to_kv_pool.swa_kv_pool,
             )
+            # WeLM writes NextN into a separate window pool at the same SWA
+            # indices. Keep each pool's K-then-V order for head-sliced PD.
+            if (
+                is_npu()
+                and isinstance(token_to_kv_pool, SWAKVPool)
+                and isinstance(draft_token_to_kv_pool, SWAKVPool)
+                and not draft_token_to_kv_pool.full_layer_nums
+                and "WeLMV4MoeForCausalLM"
+                in (process_model_config().hf_config.architectures or ())
+            ):
+                target = token_to_kv_pool.swa_kv_pool
+                draft = draft_token_to_kv_pool.swa_kv_pool
+                if (
+                    token_to_kv_pool.full_to_swa_index_mapping is None
+                    or token_to_kv_pool.full_to_swa_index_mapping
+                    is not draft_token_to_kv_pool.full_to_swa_index_mapping
+                    or draft.page_size != target.page_size
+                    or draft.dtype != target.dtype
+                    or draft.head_num != target.head_num
+                    or draft.kv_cache_layout != swa_kv_layout
+                ):
+                    raise ValueError(
+                        "WeLM NextN PD requires shared SWA indices and layout"
+                    )
+                add(
+                    StateType.SWA,
+                    *draft_token_to_kv_pool.get_state_buf_infos(),
+                    kv_layout=swa_kv_layout,
+                    view=lambda: draft,
+                )
             # MXFP8 KV: each sub-pool's block scales ride as their own component
             # so they inherit the index payload of the KV they describe.
             # Only a pool with a window sub-pool owns a full sub-pool here;

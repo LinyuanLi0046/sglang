@@ -393,6 +393,7 @@ class AscendAttnBackend(AttentionBackend):
         self.speculative_step_id = speculative_step_id
         self.use_flash_attn = False
         self.welm_shared_read_enabled = False
+        self.welm_nextn_read_enabled = False
         self.speculative_step_offset_npu = torch.tensor(
             speculative_step_id + 1, device="npu"
         )
@@ -409,13 +410,24 @@ class AscendAttnBackend(AttentionBackend):
             )
             from sglang.srt.layers.radix_attention import RadixAttention
             from sglang.srt.managers.utils import is_war_barrier_enabled
+            from sglang.srt.model_executor.runner_utils.shared_read_event import (
+                kv_offload_allows_read_done,
+            )
 
             self.use_flash_attn = True
-            self.welm_shared_read_enabled = (
+            early_read_done = (
                 is_war_barrier_enabled()
                 and not envs.SGLANG_FORCE_COARSE_WAR_BARRIER.get()
                 and get_schedule().launches_before_result
-                and model_runner.spec_algorithm.is_none()
+            )
+            self.welm_shared_read_enabled = (
+                early_read_done and model_runner.spec_algorithm.is_none()
+            )
+            self.welm_nextn_read_enabled = (
+                early_read_done
+                and self.is_draft_worker
+                and model_runner.spec_algorithm.is_eagle()
+                and kv_offload_allows_read_done(model_runner)
             )
             self.supports_prefill_cuda_graph_max_context_size = True
             # Native Flash reads the device lengths on every graph replay.
@@ -675,6 +687,14 @@ class AscendAttnBackend(AttentionBackend):
         self.attn_cp_size = get_parallel().attn_cp_size
 
     def shared_read_ends(self, fm: ForwardMode) -> SharedReadEnds:
+        # PP can draft the next chain after extend. Check outside draft capture,
+        # where the worker's PP context temporarily reports a single stage.
+        if (
+            self.welm_nextn_read_enabled
+            and fm.is_draft_extend_v2()
+            and get_parallel().pp_size == 1
+        ):
+            return SharedReadEnds.PRE_REPLAY
         if self.use_flash_attn and fm.is_decode():
             if not self.welm_shared_read_enabled:
                 return SharedReadEnds.UNKNOWN
@@ -1180,8 +1200,13 @@ class AscendAttnBackend(AttentionBackend):
     ):
         extend = fb.forward_mode.is_draft_extend_v2()
         write_locs = fb.out_cache_loc
+        history = None
         if self.is_draft_worker:
             write_locs = None
+            if self.welm_nextn_read_enabled and (extend or fb.forward_mode.is_extend()):
+                info = fb.ngram_embedding_info
+                if info is not None and info.draft_predecessors[1] is not None:
+                    history = info
         elif write_locs is None:
             # An idle rank replaying a verify graph must clear stale slots.
             write_locs = fb.req_pool_indices[:0]
@@ -1197,6 +1222,10 @@ class AscendAttnBackend(AttentionBackend):
             is_verify=fb.forward_mode.is_target_verify(),
             accepted=fb.spec_info.num_accept_tokens if extend else None,
             extend_width=fb.spec_info.num_tokens_per_req if extend else 0,
+            token_table=history.token_table if history is not None else None,
+            predecessors=(
+                history.draft_predecessors if history is not None else (None, None)
+            ),
         )
         self.forward_metadata = forward_metadata
 

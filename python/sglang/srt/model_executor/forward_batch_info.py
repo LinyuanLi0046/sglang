@@ -461,6 +461,15 @@ def prepare_welm_row_metadata(
         or [forward_batch._forward_num_tokens()]
     )
     mirror_num_requests = forward_batch.welm_mirror_num_requests
+    if forward_batch.welm_draft_widths is not None:
+        # Coordinated Extend selects one row per verify window. Prompt ranks
+        # keep token rows until the ordinary Mirror trim below.
+        normal_rows = [
+            n // width
+            for n, width in zip(
+                normal_rows, forward_batch.welm_draft_widths, strict=True
+            )
+        ]
     if mirror_num_requests is None and get_parallel().attn_dp_size == 1:
         from sglang.srt.layers.logits_processor import extend_reads_input_logprobs
 
@@ -540,6 +549,7 @@ class NgramEmbeddingInfo:
         column_starts=None,
         req_lens=None,
         skip_token_table_update=None,
+        snapshot_predecessors: bool = False,
     ) -> NgramEmbeddingInfo:
         info = cls(
             token_table=token_table,
@@ -553,6 +563,9 @@ class NgramEmbeddingInfo:
             info.column_starts[:] = column_starts
         if req_lens is not None:
             info.req_lens[:] = req_lens
+        if snapshot_predecessors:
+            # WeLM NextN graphs read these static vectors after WAR release.
+            info.draft_predecessors = token_table.new_empty((2, batch_size)).unbind()
         return info
 
     def slice(self, bs: int) -> NgramEmbeddingInfo:
@@ -881,6 +894,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     global_num_tokens_padded_cpu: Optional[List[int]] = None
     # Scheduler trim decisions, kept separate from the final padded row geometry.
     welm_mirror_num_requests: Optional[List[int]] = None
+    welm_draft_widths: Optional[List[int]] = None
     welm_dp_prefill_tokens: int = 0
     welm_row_metadata: Optional[WelmLayerRowMetadata] = None
     # Each DP rank's rows from a late-layer row switch on; None on steps that skip
@@ -1065,6 +1079,32 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
         else:
             global_num_tokens = global_num_tokens_source
             global_num_tokens_for_logprob = global_num_tokens_for_logprob_source
+
+        if (
+            self.dp_spec_prefill_coordination_applied
+            and is_draft_worker
+            and self.welm_mirror_num_requests is not None
+        ):
+            if self.spec_info.spec_input_type == SpecInputType.EAGLE_DRAFT_EXTEND:
+                # The plan expands only decode replicas by its current verify
+                # width. Undo that expansion for selected logits and, after
+                # attention-TP alignment, for NextN's collective rows.
+                if len(global_num_tokens) == 1:
+                    width = self.spec_info.num_tokens_per_req
+                    global_num_tokens_for_logprob = [
+                        global_num_tokens_for_logprob[0] // width
+                    ]
+                else:
+                    counts, global_num_tokens_for_logprob, _ = (
+                        batch.dp_spec_prefill_coordination_metadata
+                    )
+                    self.welm_draft_widths = [
+                        n // count if count else 1
+                        for n, count in zip(global_num_tokens, counts, strict=True)
+                    ]
+            else:
+                # During Draft the prompt replicas participate with zero rows.
+                self.welm_mirror_num_requests = None
 
         self.original_global_num_tokens_cpu = global_num_tokens_source
         self.global_num_tokens_cpu = global_num_tokens
@@ -2361,7 +2401,14 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
                 spec_info.topk_index = self._pad_tensor_to_size(
                     spec_info.topk_index, bs
                 )
-            if spec_info.hidden_states is not None:
+            # WeLM's first Extend consumes the Target Mirror's B hidden rows
+            # directly. Padding them to T would lose the selected-row layout.
+            mirror = self.welm_mirror_num_requests
+            if spec_info.hidden_states is not None and not (
+                mirror is not None
+                and self.forward_mode.is_extend_without_speculative()
+                and mirror[dp_slot_in(mirror)] > 0
+            ):
                 spec_info.hidden_states = self._pad_tensor_to_size(
                     spec_info.hidden_states, num_tokens
                 )

@@ -617,9 +617,12 @@ def align_window_tails(kv_args: KVArgs, prefill_state_indices, dst_state_indices
 
     sub_pools = getattr(kv_args, "state_sub_pools", None) or []
     state_types = getattr(kv_args, "state_types", None) or []
+    tails = getattr(kv_args, "state_window_tails", None)
     aligned = list(prefill_state_indices)
     for i, (state_type, sub_pool) in enumerate(zip(state_types, sub_pools)):
-        if sub_pool is None or state_type != StateType.SWA:
+        if state_type != StateType.SWA:
+            continue
+        if sub_pool is None and not (tails and tails[i]):
             continue
         if i >= len(aligned) or i >= len(dst_state_indices):
             continue
@@ -639,6 +642,16 @@ def state_indices_per_entry(
     """One payload per state entry: a sub-pool window entry carries its own
     sub-pool's pages, any other entry its state type's payload (or None)."""
     from sglang.srt.disaggregation.base.conn import StateType
+
+    # WeLM target and NextN share one page list. Resolve it afresh on each
+    # receive refresh, but avoid a second mapping lookup and host copy.
+    if (
+        len(state_types) == 2
+        and state_types[0] == state_types[1] == StateType.SWA
+        and kv_args.state_sub_pools == [None, None]
+        and kv_args.state_window_tails[0] is not None
+    ):
+        return [payloads[StateType.SWA]()] * 2
 
     return [
         (
@@ -2054,6 +2067,7 @@ def setup_state_kv_args(
     from sglang.srt.hardware_backend.npu.memory_pool_npu import NPUMLATokenToKVPool
     from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
     from sglang.srt.mem_cache.memory_pool import DSATokenToKVPool
+    from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
 
     kv_args.state_types = []
     kv_args.dsa_index_k_token_bytes = None
@@ -2129,6 +2143,15 @@ def setup_state_kv_args(
         (window_tails or {}).get(sub_pool) if sub_pool is not None else None
         for sub_pool in kv_args.state_sub_pools
     ]
+    if (
+        isinstance(draft_token_to_kv_pool, SWAKVPool)
+        and kv_args.state_types == [StateType.SWA, StateType.SWA]
+        and kv_args.state_sub_pools == [None, None]
+    ):
+        # Advertise one retention bound for both static WeLM entries. Peers
+        # with different draft step counts may require different tail lengths.
+        tail = (window_tails or {}).get(draft_token_to_kv_pool.WINDOW_SUB_POOL)
+        kv_args.state_window_tails = [tail, tail]
     # MLA token KV beside recurrent state.
     kv_args.is_hybrid_mla_backend = (
         is_mla_backend(owner_view) and StateType.MAMBA in kv_args.state_types

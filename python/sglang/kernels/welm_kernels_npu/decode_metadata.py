@@ -92,11 +92,15 @@ def _welm_decode_metadata_kernel(
     used_kv,
     scatter_slots,
     scatter_swa_slots,
+    token_table,
+    prev1,
+    prev2,
     input_slots,
     BATCH: tl.constexpr,
     MAX_BATCH: tl.constexpr,
     PAGES: tl.constexpr,
     CONTEXT: tl.constexpr,
+    OE_CONTEXT: tl.constexpr,
     REQ_ROWS: tl.constexpr,
     VERIFY_WIDTH: tl.constexpr,
     EXTEND_WIDTH: tl.constexpr,
@@ -148,6 +152,16 @@ def _welm_decode_metadata_kernel(
             valid_length = token < MAX_BATCH
             tl.store(used_q + token, q_len, mask=valid_length)
             tl.store(used_kv + token, kv_len, mask=valid_length)
+            if token_table is not None:
+                # The next bonus follows the accepted prefix, not the rejected
+                # verify suffix. Snapshot both predecessors before WAR release.
+                req = tl.load(req_ids + token, mask=valid_row, other=-1)
+                valid_req = (req >= 0) & (req < REQ_ROWS) & (kv_len <= OE_CONTEXT)
+                end_ptr = token_table + req.to(tl.int64) * OE_CONTEXT + kv_len
+                p1 = tl.load(end_ptr - 1, mask=valid_req & (kv_len >= 1), other=0)
+                p2 = tl.load(end_ptr - 2, mask=valid_req & (kv_len >= 2), other=0)
+                tl.store(prev1 + token, p1, mask=valid_row)
+                tl.store(prev2 + token, p2, mask=valid_row)
             # Only the target writes KV, including the NextN mirror. Its
             # scatter buffers contain B * width slots, not one per request.
             if slots is not None:
@@ -188,6 +202,8 @@ def prepare_welm_decode_metadata(
     is_verify=False,
     accepted=None,
     extend_width=0,
+    token_table=None,
+    predecessors=(None, None),
 ):
     from sglang.kernels.welm_kernels_npu.launch_utils import _welmv4_1d_grid
 
@@ -218,11 +234,14 @@ def prepare_welm_decode_metadata(
         length_storage.seq_lens,
         metadata.scatter_full,
         metadata.scatter_swa,
+        token_table,
+        *predecessors,
         write_locs.numel() if write_locs is not None else 0,
         BATCH=batch,
         MAX_BATCH=max_batch,
         PAGES=pages,
         CONTEXT=req_to_token.shape[1],
+        OE_CONTEXT=token_table.shape[1] if token_table is not None else 0,
         REQ_ROWS=req_to_token.shape[0],
         VERIFY_WIDTH=width if is_verify else 0,
         EXTEND_WIDTH=extend_width,

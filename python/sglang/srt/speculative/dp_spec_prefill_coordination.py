@@ -41,6 +41,7 @@ class DPSpecPrefillCoordinationPlan(msgspec.Struct, frozen=True):
         )
 
     def apply(self, batch, phase, rank, *, local_only):
+        tokens, logprobs = self.phase_counts(phase)
         if (
             phase == "draft_extend"
             and getattr(batch, "welm_mirror_num_requests", None) is not None
@@ -48,10 +49,7 @@ class DPSpecPrefillCoordinationPlan(msgspec.Struct, frozen=True):
             # NextN selects one row per verify window before the LM head.
             widths = [1 if p else self.verify_width for p in self.prefills]
             batch.welm_draft_widths = [widths[rank]] if local_only else widths
-            tokens = [n * w for n, w in zip(self.counts, widths)]
             logprobs = self.logprob_counts
-        else:
-            tokens, logprobs = self.phase_counts(phase)
         # Local drafts and EP-only batches retain only this rank's counts.
         if local_only:
             tokens, logprobs = [tokens[rank]], [logprobs[rank]]

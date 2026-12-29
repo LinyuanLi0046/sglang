@@ -1616,10 +1616,13 @@ def require_mlp_tp_gather(*, moe_a2a_backend=None):
             if moe_a2a_backend.is_ascend_ops() and get_parallel().moe_ep_size > 1:
                 from sglang.srt.layers.moe.utils import get_moe_ascend_ops_config
 
-                # WeLM AllReduce needs all DP row counts and a common graph
+                # WeLM AllReduce and decode AllGather need a common graph
                 # bucket even when the dense MLP and LM head are DP-local.
                 ops = get_moe_ascend_ops_config()
-                if "allreduce" in (ops.decode, ops.mirror):
+                if (
+                    "allreduce" in (ops.decode, ops.mirror)
+                    or ops.decode == "allgather"
+                ):
                     return True
             return (
                 get_parallel().moe_dense_tp_size

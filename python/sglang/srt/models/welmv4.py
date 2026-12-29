@@ -1057,16 +1057,17 @@ class WelmModel(nn.Module):
         parallel.attn_tp_group.enable_hccl_outplace_all_reduce()
         if not self.ep:
             parallel.moe_tp_group.enable_hccl_outplace_all_reduce()
-        elif parallel.attn_dp_size > 1 and "allreduce" in (
-            self.decode_mode,
-            self.mirror_mode,
-        ):
-            if envs.SGLANG_SCHEDULER_SKIP_ALL_GATHER.get():
+        elif parallel.attn_dp_size > 1:
+            uses_allreduce = "allreduce" in (self.decode_mode, self.mirror_mode)
+            if (
+                uses_allreduce or self.decode_mode == "allgather"
+            ) and envs.SGLANG_SCHEDULER_SKIP_ALL_GATHER.get():
                 raise ValueError(
-                    "WeLM DP AllReduce requires scheduler row counts across DP "
-                    "ranks. Unset SGLANG_SCHEDULER_SKIP_ALL_GATHER."
+                    "WeLM DP AllReduce or decode AllGather requires scheduler row "
+                    "counts across DP ranks. Unset SGLANG_SCHEDULER_SKIP_ALL_GATHER."
                 )
-            parallel.tp_group.enable_hccl_outplace_all_reduce()
+            if uses_allreduce:
+                parallel.tp_group.enable_hccl_outplace_all_reduce()
 
     def __init__(self, config, quant_config, prefix):
         super().__init__()

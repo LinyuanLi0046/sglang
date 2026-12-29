@@ -1050,7 +1050,7 @@ class ModelConfig:
         self.is_local_attention_model = is_local_attention_model(
             self.hf_config.architectures
         )
-        if not WELMV4_MODEL_ARCHS.isdisjoint(self.hf_config.architectures):
+        if "WeLMV4MoeForCausalLM" in self.hf_config.architectures:
             grams = getattr(self.hf_config, "oe_grams", ()) or ()
             self.use_ngram_embedding = bool(
                 grams and getattr(self.hf_config, "oe_vocab_sizes", ())
@@ -1542,10 +1542,8 @@ class ModelConfig:
         attention.  Not every hybrid-SWA model uses them.
         """
         archs = self.hf_config.architectures or []
-        if not WELMV4_MODEL_ARCHS.isdisjoint(archs):
-            sinks = getattr(self.hf_text_config, "enable_attn_sink_layerwise", ())
-            offset = getattr(self.hf_text_config, "num_target_hidden_layers", 0)
-            return any(sinks[offset : offset + self.hf_text_config.num_hidden_layers])
+        if "WeLMV4MoeForCausalLM" in archs:
+            return any(getattr(self.hf_text_config, "enable_attn_sink_layerwise", ()))
         if any(a in SWA_SINK_ARCHS for a in archs):
             return True
 

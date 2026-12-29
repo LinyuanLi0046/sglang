@@ -3150,11 +3150,11 @@ def get_welmv4_layerwise_sliding_windows(
     num_layers: Optional[int] = None,
     layer_offset: int = 0,
 ) -> List[int]:
-    """Normalize active WeLM layer windows to SGLang's left-history convention.
+    """Return the left context for each active WeLM layer, or ``-1`` for full attention.
 
-    WeLM checkpoint values include the current token.  A positive value smaller
-    than the effective full-attention limit is a real SWA window and is returned
-    as ``raw_window - 1``.  Full-attention layers are returned as ``-1``.
+    Match WeLM's GPU FA3 path by using each SWA value directly as the number
+    of preceding tokens.  A window of 512 allows 512 past tokens plus the
+    current token.
 
     ``layer_offset`` is intentionally explicit so a future NextN worker can read
     configuration index ``target_layer_count + local_layer_id`` while retaining
@@ -3188,7 +3188,7 @@ def get_welmv4_layerwise_sliding_windows(
         is_swa = raw_window > 0 and (
             full_window_limit is None or raw_window < full_window_limit
         )
-        normalized.append(raw_window - 1 if is_swa else -1)
+        normalized.append(raw_window if is_swa else -1)
 
     return normalized
 

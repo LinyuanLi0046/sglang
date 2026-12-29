@@ -3168,7 +3168,7 @@ def get_welmv4_layerwise_sliding_windows(
     of preceding tokens.  A window of 512 allows 512 past tokens plus the
     current token.
 
-    ``layer_offset`` lets the NextN worker read
+    ``layer_offset`` is intentionally explicit so a future NextN worker can read
     configuration index ``target_layer_count + local_layer_id`` while retaining
     local layer IDs for its own KV pool.  The current target model uses offset 0.
     """

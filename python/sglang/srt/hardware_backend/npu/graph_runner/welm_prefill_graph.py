@@ -4,7 +4,6 @@ from copy import copy
 from dataclasses import replace
 
 import torch
-
 from sglang.kernels.welm_kernels_npu.prefill_metadata import (
     prepare_welm_prefill_metadata,
 )

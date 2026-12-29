@@ -21,9 +21,6 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple, Union
 
 import torch
 import torch.nn.functional as F
-from torch import nn
-from transformers import PretrainedConfig
-
 from sglang.srt.configs.model_config import get_welmv4_layerwise_sliding_windows
 from sglang.srt.environ import envs
 from sglang.srt.layers.layer_boundary.adapters.attention import attn_tp_gather
@@ -70,6 +67,8 @@ from sglang.srt.runtime_context import (
     get_spec,
 )
 from sglang.srt.utils import is_npu
+from torch import nn
+from transformers import PretrainedConfig
 
 if is_npu():
     from sglang.kernels.welm_kernels_npu.norm import (
@@ -968,10 +967,7 @@ class WelmLogitsProcessor(LogitsProcessor):
         aux_hidden_states,
         logits_metadata,
     ):
-        if (
-            isinstance(logits_metadata, _MirrorTailLogitsMetadata)
-            and logits_metadata.forward_mode.is_extend_without_speculative()
-        ):
+        if isinstance(logits_metadata, _MirrorTailLogitsMetadata):
             return (
                 hidden_states,
                 hidden_states_before_norm,
@@ -1354,28 +1350,18 @@ class WelmModel(nn.Module):
         requests = min(info.req_lens.numel(), forward_batch.req_pool_indices.numel(), n)
         if forward_batch._original_batch_size is not None:
             requests = min(requests, forward_batch._original_batch_size)
-        mode = forward_batch._original_forward_mode or forward_batch.forward_mode
-        if (
-            selected
-            or mode.is_decode()
-            or mode.is_target_verify()
-            or mode.is_draft_extend_v2()
-        ):
-            # Verify starts at L (the bonus token). Draft extend uses the
-            # predictions at L+1 and sees the post-write length L+width. When
-            # only the accepted tail is needed, its position is L+accept_len.
+        mode = forward_batch.logical_forward_mode
+        if selected or mode.is_decode() or mode.is_target_verify():
             width, shift = 1, 0
             accept_lens = None
             columns = forward_batch.seq_lens
             if mode.is_target_verify():
                 width = forward_batch.spec_info.draft_token_num
             elif mode.is_draft_extend_v2():
-                if selected:
-                    shift = -forward_batch.spec_info.num_tokens_per_req
-                    accept_lens = forward_batch.spec_info.num_accept_tokens
-                else:
-                    width = forward_batch.spec_info.num_tokens_per_req
-                    shift = 1 - width
+                # NextN already selected one row per request. Its bonus is at
+                # L + accept_len, while the post-verify length is L + width.
+                shift = -forward_batch.spec_info.num_tokens_per_req
+                accept_lens = forward_batch.spec_info.num_accept_tokens
             elif mode.is_decode() and self.is_nextn_model:
                 # First proposal follows the bonus. Later proposals have
                 # both predecessors explicitly supplied by the draft loop.
@@ -1615,9 +1601,7 @@ class WelmModel(nn.Module):
             resume = mirror_phase and normal_tail
             prepared_q = tail_q if resume else None
             prefetch = (
-                self.enable_weight_prefetch
-                and rows > 0
-                and (not group_extend or mirror)
+                self.enable_weight_prefetch and rows > 0 and (not group_extend or mirror)
                 and (prefill_graph is None or mirror_phase)
             )
             prefetch_qkv = prefetch and prepared_q is None
@@ -1925,18 +1909,17 @@ class WeLMV4MoeForCausalLM(nn.Module):
         hidden, selected_tail = self.model(
             input_ids, positions, forward_batch, input_embeds
         )
+        # NextN draft extend also returns one preselected row per request.
+        if (
+            self.model.is_nextn_model
+            and forward_batch.forward_mode.is_draft_extend_v2()
+        ):
+            selected_tail = True
         metadata = (
             _MirrorTailLogitsMetadata.from_forward_batch(forward_batch)
             if selected_tail
             else forward_batch
         )
-        if (
-            self.model.is_nextn_model
-            and forward_batch.forward_mode.is_draft_extend_v2()
-        ):
-            # Already selected the accepted rows before the decoder.
-            metadata = LogitsMetadata.from_forward_batch(forward_batch)
-            metadata.draft_extend_select_index = None
         before_norm = None
         if isinstance(hidden, tuple):
             hidden, before_norm = hidden

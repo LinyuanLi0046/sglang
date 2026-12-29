@@ -24,9 +24,7 @@ def _welmv4_u32_remainder(value, divisor: tl.constexpr):
     return value - quotient * divisor
 
 
-@triton.jit(
-    do_not_specialize=["num_tokens", "out_stride", "num_token_tiles", "num_tasks"]
-)
+@triton.jit(do_not_specialize=["num_tokens", "out_stride", "num_token_tiles", "num_tasks"])
 def _welmv4_oe_hash_prefill_4way_kernel(
     input_ids_ptr,
     token_table_ptr,

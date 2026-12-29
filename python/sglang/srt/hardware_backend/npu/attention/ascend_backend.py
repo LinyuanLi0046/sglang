@@ -404,7 +404,6 @@ class AscendAttnBackend(AttentionBackend):
                     "WeLM native Flash requires a BF16 KV cache for both BF16 and ModelSlim MXFP8 weights"
                 )
             from cann_ops_transformer import flash_attn, flash_attn_metadata
-
             from sglang.kernels.welm_kernels_npu.decode_metadata import (
                 prepare_welm_decode_metadata,
             )
@@ -5349,6 +5348,7 @@ class AscendAttnMultiStepDraftBackend:
 
     def init_forward_metadata(self, forward_batch: ForwardBatch):
         def call_fn(i, forward_batch):
+            assert forward_batch.spec_info is not None
             self.attn_backends[i].init_forward_metadata(forward_batch)
 
         self.common_template(forward_batch, call_fn)

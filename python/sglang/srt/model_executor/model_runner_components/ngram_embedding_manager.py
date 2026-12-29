@@ -338,7 +338,9 @@ class NgramEmbeddingManager:
             if chunked_req is not None:
                 skip_token_table_update = [req is chunked_req for req in batch.reqs]
                 batch.ne_skip_token_table_update = (
-                    async_h2d(skip_token_table_update, dtype=torch.bool, device=device)
+                    async_h2d(
+                        skip_token_table_update, dtype=torch.bool, device=device
+                    )
                     if any(skip_token_table_update)
                     else None
                 )

@@ -11,7 +11,9 @@ import triton.language as tl
 from sglang.kernels.welm_kernels_npu.launch_utils import _welmv4_1d_grid
 
 
-@triton.jit(do_not_specialize=["num_tokens", "num_token_tiles", "num_tasks"])
+@triton.jit(
+    do_not_specialize=["num_tokens", "num_token_tiles", "num_tasks"]
+)
 def _welmv4_token_table_ragged_update_kernel(
     token_table_ptr,
     tokens_ptr,
@@ -79,19 +81,22 @@ def _welmv4_token_table_decode_update_kernel(
         req_indices = tokens // WIDTH
         real_mask = req_indices.to(tl.float32) < batch_size
         if HAS_SKIP_MASK:
-            skip = tl.load(skip_mask_ptr + req_indices, mask=real_mask, other=1).to(
-                tl.int1
-            )
-            real_mask = real_mask & (~skip)
-        rows = tl.load(req_pool_indices_ptr + req_indices, mask=real_mask, other=0).to(
-            tl.int32
-        )
-        columns = tl.load(seq_lens_ptr + req_indices, mask=real_mask, other=0).to(
-            tl.int32
-        )
+            skip = tl.load(
+                skip_mask_ptr + req_indices, mask=real_mask, other=1
+            ).to(tl.int1)
+        else:
+            skip = tl.zeros((BLOCK_B,), dtype=tl.int1)
+        rows = tl.load(
+            req_pool_indices_ptr + req_indices, mask=real_mask, other=0
+        ).to(tl.int32)
+        columns = tl.load(
+            seq_lens_ptr + req_indices, mask=real_mask, other=0
+        ).to(tl.int32)
         columns += tokens - req_indices * WIDTH
         values = tl.load(next_token_ids_ptr + tokens, mask=real_mask, other=0)
-        update_mask = real_mask & (columns.to(tl.float32) < context_len)
+        update_mask = (
+            real_mask & (~skip) & (columns.to(tl.float32) < context_len)
+        )
         tl.store(
             token_table_ptr + rows * context_len + columns,
             values,
@@ -116,7 +121,9 @@ def welmv4_token_table_ragged_update_npu(
         return
     num_token_tiles = triton.cdiv(max_req_len, block_t)
     num_tasks = req_lens.numel() * num_token_tiles
-    _welmv4_token_table_ragged_update_kernel[_welmv4_1d_grid(num_tasks, tokens.device)](
+    _welmv4_token_table_ragged_update_kernel[
+        _welmv4_1d_grid(num_tasks, tokens.device)
+    ](
         token_table,
         tokens,
         row_indices,

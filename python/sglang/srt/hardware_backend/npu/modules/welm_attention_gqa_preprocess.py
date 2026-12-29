@@ -8,7 +8,6 @@ from typing import TYPE_CHECKING, Any, Optional, Tuple
 import torch
 import torch.nn.functional as F
 import torch_npu
-
 from sglang.kernels.welm_kernels_npu.norm import mmq_style_k_rms_norm
 from sglang.srt.hardware_backend.npu.modules.welm_prefill_overlap import (
     GateInput,
@@ -43,8 +42,6 @@ def _get_welm_fused_qkv_program(
     if is_mx:
         from sglang.kernels.welm_kernels_npu.fused_qkv_proj_norm_rope_cache_mx import (
             compile_aot_mx as compile_aot,
-        )
-        from sglang.kernels.welm_kernels_npu.fused_qkv_proj_norm_rope_cache_mx import (
             compile_aot_mx_rank_chunk as compile_aot_rank_chunk,
         )
     else:
@@ -94,7 +91,6 @@ def _get_welm_fused_qkv_decode_program(
             # Ordinary graph warmup prepares/loads every captured shape.
             return None
         from cannbotdsl.ops.info import get_platform_info
-
         from sglang.kernels.welm_kernels_npu.decode_qkv import compile_qkv
 
         info = get_platform_info(stream=torch.npu.current_stream(device))
@@ -119,7 +115,9 @@ def _get_welm_fused_qkv_decode_program(
     return program
 
 
-def _fused_qkv_supported(attention: WelmAttention, hidden_states: torch.Tensor) -> bool:
+def _fused_qkv_supported(
+    attention: "WelmAttention", hidden_states: torch.Tensor
+) -> bool:
     tp = attention.fused_qkv_attn_tp_size
     return (
         attention.fused_qkv
@@ -138,14 +136,14 @@ def _fused_qkv_supported(attention: WelmAttention, hidden_states: torch.Tensor) 
     )
 
 
-def _static_decode_supported(attention: WelmAttention) -> bool:
+def _static_decode_supported(attention: "WelmAttention") -> bool:
     return (
         isinstance(attention.qkv_proj.quant_method, UnquantizedLinearMethod)
         and attention.rotary_emb.is_neox_style
     )
 
 
-def _get_kv_cache_and_slots(attention: WelmAttention, forward_batch: ForwardBatch):
+def _get_kv_cache_and_slots(attention: "WelmAttention", forward_batch: "ForwardBatch"):
     buffers = get_attn_backend().get_fused_kv_write_buffers(
         attention.attn, forward_batch
     )
@@ -306,10 +304,10 @@ def prepare_prefill_tail(
 
 
 def _forward_fallback_npu(
-    attention: WelmAttention,
+    attention: "WelmAttention",
     positions: torch.Tensor,
     hidden_states: torch.Tensor | Tuple[torch.Tensor, torch.Tensor],
-    forward_batch: ForwardBatch,
+    forward_batch: "ForwardBatch",
     mirror_kv,
     tail,
     mirror_input: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
@@ -329,7 +327,9 @@ def _forward_fallback_npu(
         mirror_kv[attention.layer_id] = (raw_k, raw_v)
 
     if attention.q_norm is not None:
-        q = attention.q_norm(q.reshape(-1, attention.num_heads, attention.head_dim))[0]
+        q = attention.q_norm(
+            q.reshape(-1, attention.num_heads, attention.head_dim)
+        )[0]
     q = q.contiguous()
     if attention.k_norm is not None:
         k = mmq_style_k_rms_norm(
@@ -353,10 +353,10 @@ def _forward_fallback_npu(
 
 
 def _forward_static_decode_npu(
-    attention: WelmAttention,
+    attention: "WelmAttention",
     positions: torch.Tensor,
     hidden_states: torch.Tensor,
-    forward_batch: ForwardBatch,
+    forward_batch: "ForwardBatch",
     mirror_kv,
     tail,
 ) -> QkvResult:
@@ -425,10 +425,10 @@ def _forward_static_decode_npu(
 
 
 def _forward_mirror_decode_npu(
-    attention: WelmAttention,
+    attention: "WelmAttention",
     positions: torch.Tensor,
     hidden_states: torch.Tensor,
-    forward_batch: ForwardBatch,
+    forward_batch: "ForwardBatch",
     mirror_kv,
     tail,
     mirror_input: Tuple[torch.Tensor, torch.Tensor],
@@ -661,10 +661,10 @@ def _forward_dynamic_npu(
 
 
 def _forward_decode_npu(
-    attention: WelmAttention,
+    attention: "WelmAttention",
     positions: torch.Tensor,
     hidden_states: torch.Tensor,
-    forward_batch: ForwardBatch,
+    forward_batch: "ForwardBatch",
     mirror_kv,
     tail,
 ) -> QkvResult:
@@ -699,10 +699,10 @@ def _forward_decode_npu(
 
 
 def _forward_mirror_npu(
-    attention: WelmAttention,
+    attention: "WelmAttention",
     positions: torch.Tensor,
     hidden_states: torch.Tensor,
-    forward_batch: ForwardBatch,
+    forward_batch: "ForwardBatch",
     mirror_kv,
     tail,
 ) -> QkvResult:
@@ -787,10 +787,10 @@ def prepare_prefill_qkv_overlap(
 
 
 def _forward_prefill_npu(
-    attention: WelmAttention,
+    attention: "WelmAttention",
     positions: torch.Tensor,
     hidden_states: torch.Tensor,
-    forward_batch: ForwardBatch,
+    forward_batch: "ForwardBatch",
     mirror_kv,
     tail,
 ) -> QkvResult:
@@ -809,10 +809,10 @@ def _forward_prefill_npu(
 
 
 def forward_gqa_prepare_npu(
-    attention: WelmAttention,
+    attention: "WelmAttention",
     positions: torch.Tensor,
     hidden_states: torch.Tensor,
-    forward_batch: ForwardBatch,
+    forward_batch: "ForwardBatch",
     mirror_kv,
     tail,
 ) -> QkvResult:

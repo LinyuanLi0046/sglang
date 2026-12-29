@@ -576,8 +576,9 @@ def capture_prefill_graph(
             return result(eager_runner)
         return result(None)
 
-    # Eagle retries after sharing the final embedding weights. Drafts that
-    # consume per-batch target state (WeLM MTP) still need eager prefill.
+    # Draft models skip here during __init__; the eagle worker calls
+    # this method explicitly (force_for_draft_worker=True) after
+    # init_lm_head so graphs capture the final embedding weights.
     if model_runner.is_draft_worker and (
         not force_for_draft_worker
         or not getattr(model_runner.model, "supports_prefill_cuda_graph", True)

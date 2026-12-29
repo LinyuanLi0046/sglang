@@ -286,20 +286,18 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             token_to_kv_pool_allocator=token_to_kv_pool_allocator,
             sampling_params_pool=sampling_params_pool,
         )
-        if _is_npu:
-            history = self.target_worker.model_runner.ngram_embedding_manager
-            if history.use_welm_token_table_kernels:
-                # The target stages the prompt and each linear verify window.
-                # NextN only reads them, including on captured graph replays.
-                self.draft_runner.ngram_embedding_manager = history
         check_draft_branch_tail_copy(
             self.draft_runner.token_to_kv_pool, self.topk, get_schedule().page_size
         )
         if not self.target_embed_and_head_shared:
             self._share_target_embed_and_head()
-        target = self.target_worker.model_runner.model
-        if hasattr(target, "bind_mtp_cache"):
-            target.bind_mtp_cache(
+        target = self.target_worker.model_runner
+        if _is_npu and hasattr(target.model, "bind_mtp_cache"):
+            # NextN reads the target's token history but has its own KV pool.
+            history = target.ngram_embedding_manager
+            if history.use_welm_token_table_kernels:
+                self.draft_runner.ngram_embedding_manager = history
+            target.model.bind_mtp_cache(
                 self.draft_runner.model, self.draft_runner.token_to_kv_pool
             )
         self._init_draft_probs_vocab_scatter()
@@ -1536,15 +1534,14 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         # Reorganize the spec info for the next batch
         if not can_run_decode_cuda_graph:
             # A draft selecting before attention only needs DP padding removed.
-            index = (
-                slice(0, select_index.numel()) if select_before_extend else select_index
-            )
+            if select_before_extend:
+                select_index = slice(0, select_index.numel())
             draft_logits_output.next_token_logits = (
-                draft_logits_output.next_token_logits[index]
+                draft_logits_output.next_token_logits[select_index]
             )
             if draft_logits_output.hidden_states is not None:
                 draft_logits_output.hidden_states = draft_logits_output.hidden_states[
-                    index
+                    select_index
                 ]
 
         # The always-present strategy returns captured top-1 or invokes this

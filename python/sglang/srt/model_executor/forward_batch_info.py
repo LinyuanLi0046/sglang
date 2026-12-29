@@ -74,7 +74,7 @@ from sglang.srt.runtime_context import (
     get_parallel,
     mamba_cache_chunk_size,
 )
-from sglang.srt.speculative.spec_info import SpecInputType
+from sglang.srt.speculative.spec_info import SpecInputType, SpeculativeAlgorithm
 from sglang.srt.utils import (
     is_cpu,
     is_cuda,
@@ -104,7 +104,7 @@ if TYPE_CHECKING:
     from sglang.srt.model_executor.model_runner import ModelRunner
     from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
     from sglang.srt.speculative.ragged_verify import RaggedVerifyLayout
-    from sglang.srt.speculative.spec_info import SpecInput, SpeculativeAlgorithm
+    from sglang.srt.speculative.spec_info import SpecInput
 
 # Warn-once flag for the deprecated skip_attn_backend_init kwarg; see
 # ForwardBatch.apply_deprecated_skip_attn_backend_init.
@@ -1421,7 +1421,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
                 ret.forward_mode.is_mixed()
                 and model_runner.ngram_embedding_manager.use_welm_token_table_kernels
                 and not model_runner.is_draft_worker
-                and model_runner.spec_algorithm.is_eagle()
+                and model_runner.spec_algorithm is SpeculativeAlgorithm.EAGLE
             ):
                 model_runner.ngram_embedding_manager.prepare_welm_mtp(
                     ret, batch.num_prefill_rows()

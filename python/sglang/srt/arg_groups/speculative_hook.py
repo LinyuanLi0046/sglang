@@ -1468,7 +1468,20 @@ def _handle_eagle_family(server_args: ServerArgs) -> None:
         )
 
     model_arch = model_config_of(server_args).hf_config.architectures[0]
-    if model_arch in [
+    welm_mtp = (
+        model_arch == "WeLMV4MoeForCausalLM" and cfg.speculative_algorithm == "EAGLE"
+    )
+    if (
+        welm_mtp
+        and cfg.device == "npu"
+        and attn_dp_enabled_of(cfg)
+        and envs.SGLANG_ENABLE_DP_SPEC_PREFILL_COORDINATION.get()
+    ):
+        raise ValueError(
+            "WeLM MTP with NPU DP attention requires "
+            "SGLANG_ENABLE_DP_SPEC_PREFILL_COORDINATION=0."
+        )
+    if welm_mtp or model_arch in [
         "DeepseekV32ForCausalLM",
         "DeepseekV3ForCausalLM",
         "DeepseekV4ForCausalLM",

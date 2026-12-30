@@ -1,4 +1,4 @@
-"""Two ordered WeLM transformer bodies on the existing NPU breakable graph backend."""
+"""WeLM Prompt, Mirror and NextN bodies on the NPU breakable graph backend."""
 
 from copy import copy
 from dataclasses import replace
@@ -21,7 +21,11 @@ from sglang.srt.model_executor.runner.shape_key import ShapeKey
 from sglang.srt.model_executor.runner_backend_utils.hicache_graph_events import (
     wait_for_layer_loads,
 )
+from sglang.srt.model_executor.runner_utils.shared_read_event import (
+    record_shared_read_done,
+)
 from sglang.srt.runtime_context import get_schedule
+from sglang.srt.speculative.spec_info import SpecInputType
 
 
 def _mirror_buckets(configured, limit):
@@ -47,6 +51,8 @@ class WelmPrefillGraphAdapter:
     def __init__(self, runner, mirror_bs):
         self.runner = runner
         self.model = runner.layer_model
+        self.nextn = self.model.is_nextn_model
+        self.mirror_label = "welm:nextn" if self.nextn else "welm:mirror"
         self.dp_size = self.model.parallel.attn_dp_size
         self.attn = runner.model_runner.attn_backend
         self.mixed_chunk = get_schedule().enable_mixed_chunk
@@ -58,17 +64,30 @@ class WelmPrefillGraphAdapter:
             runner.max_context_size or self.attn.req_to_token.shape[1],
             runner.model_runner.model_config.context_len,
         )
-        self.storage = self.attn._new_flash_attn_metadata(b, self.context, t)
+        self.storage = self.attn._new_flash_attn_metadata(
+            b, self.context, b if self.nextn else t
+        )
         with torch.device(runner.device):
-            self.mirror_cu = torch.arange(b + 1, dtype=torch.int32)
-            self.mirror_used = torch.zeros(b, dtype=torch.int32)
-            self.tails = torch.zeros(b, dtype=torch.int64)
-            self.positions = torch.zeros_like(self.tails)
-            self.oe_ids = (
-                torch.zeros((4, t), dtype=torch.int32)
-                if self.model.oe_vocab_sizes
-                else None
-            )
+            if self.nextn:
+                self.nextn_batches = {}
+                self.read_done = (
+                    self.attn.welm_nextn_read_enabled
+                    and envs.SGLANG_ENABLE_PREFILL_WAR_READ_DONE.get()
+                )
+                oe = runner.model_runner.ngram_embedding_manager
+                self.history = oe.create_welm_draft_history(b, snapshot=self.read_done)
+                self.mirror_cu = self.storage.cu_seqlens_q
+                self.mirror_used = self.storage.seqused_q
+            else:
+                self.mirror_cu = torch.arange(b + 1, dtype=torch.int32)
+                self.mirror_used = torch.zeros(b, dtype=torch.int32)
+                self.tails = torch.zeros(b, dtype=torch.int64)
+                self.positions = torch.zeros_like(self.tails)
+                self.oe_ids = (
+                    torch.zeros((4, t), dtype=torch.int32)
+                    if self.model.oe_vocab_sizes
+                    else None
+                )
         # The first Prompt warmup establishes the actual norm/residual dtypes.
         self.hidden = self.residual = self.tail_q = None
         # The largest Prompt warms up first. Keep its AG receive arenas alive
@@ -133,15 +152,27 @@ class WelmPrefillGraphAdapter:
             if self.dp_size > 1
             else self._real_bs(batch)
         )
-        return ShapeKey(t, "welm:prompt"), ShapeKey(
-            self.runner._pad_to_bucket(b, self.buckets), "welm:mirror"
-        )
+        size = self.runner._pad_to_bucket(b, self.buckets)
+        mirror = ShapeKey(size, self.mirror_label)
+        return (mirror,) if self.nextn else (ShapeKey(t, "welm:prompt"), mirror)
 
     def can_run(self, batch):
         n = batch.input_ids.numel()
+        # A missed steady-state Draft Extend graph must fall through to eager.
+        if self.nextn and (
+            batch.forward_mode not in (ForwardMode.EXTEND, ForwardMode.MIXED)
+            or batch.spec_info is None
+            or batch.spec_info.spec_input_type != SpecInputType.EAGLE_DRAFT_EXTEND
+            or batch.spec_info.num_tokens_per_req != 1
+            or batch.spec_info.select_index is not None
+        ):
+            return False
         if (
             n > self.runner.max_num_tokens
-            or batch.capture_hidden_mode not in (None, CaptureHiddenMode.NULL)
+            or (
+                batch.capture_hidden_mode not in (None, CaptureHiddenMode.NULL)
+                and not self.model.capture_mtp
+            )
             or batch.return_hidden_states_before_norm
         ):
             return False
@@ -167,10 +198,11 @@ class WelmPrefillGraphAdapter:
             if (
                 mode not in (ForwardMode.EXTEND, ForwardMode.MIXED)
                 or (mode.is_mixed() and not self.mixed_chunk)
-                or batch.spec_info is not None
+                or (batch.spec_info is not None and not self.nextn)
                 or batch.return_pooled_hidden_states
                 or batch.welm_row_metadata is None
                 or not batch.welm_row_metadata.can_trim
+                or (self.nextn and batch.spec_info.hidden_states.shape[0] != b)
                 or not 0 < b <= self.buckets[-1]
             ):
                 return False
@@ -268,15 +300,16 @@ class WelmPrefillGraphAdapter:
     def capture(self):
         # The backend shares its first tensor output across all keys. Prompt
         # returns None, then the largest Mirror reserves the output buffer.
-        for t in reversed(self.runner.capture_num_tokens):
-            self._capture_one(t, mirror=False)
+        if not self.nextn:
+            for t in reversed(self.runner.capture_num_tokens):
+                self._capture_one(t, mirror=False)
         for b in reversed(self.buckets):
             self._capture_one(b, mirror=True)
 
     def _capture_one(self, size, *, mirror):
         runner = self.runner
         fb, _ = runner.capture_prepare(size)
-        key = ShapeKey(size, "welm:mirror" if mirror else "welm:prompt")
+        key = ShapeKey(size, self.mirror_label if mirror else "welm:prompt")
         md = self.metadata[key] = self._view(size, mirror)
         b = size if mirror else self.buckets[-1]
         fb.batch_size = b
@@ -303,7 +336,7 @@ class WelmPrefillGraphAdapter:
         fb.extend_seq_lens.copy_(fb.seq_lens)
         fb.extend_prefix_lens.zero_()
         fb.extend_start_loc.copy_(torch.tensor(starts, device="cpu"))
-        fb.req_pool_indices.fill_(-1)
+        fb.req_pool_indices.fill_(0 if self.nextn else -1)
         fb.out_cache_loc.fill_(-1)
         fb.input_ids.zero_()
         fb.positions.zero_()
@@ -312,7 +345,14 @@ class WelmPrefillGraphAdapter:
             mirror_full_rows=[b] * self.dp_size,
             mirror_trim=[not mirror] * self.dp_size,
         )
-        if mirror:
+        if self.nextn:
+            self.nextn_batches[size] = fb
+            fb.next_token_logits_buffer = runner._next_token_logits_buffer(b)
+            fb.ngram_embedding_info = self.history
+            self.attn._update_flash_attn_decode_metadata(
+                fb, md, length_storage=self.storage
+            )
+        elif mirror:
             md.seq_lens.fill_(1)
             md.seqused_q.fill_(1)
         else:
@@ -331,6 +371,9 @@ class WelmPrefillGraphAdapter:
 
         def run_once():
             self.attn.forward_metadata = md
+            if self.nextn:
+                # Keep the Python selected-tail marker outside the graph.
+                return runner._run_forward(fb, size, prefill_graph=self)[0]
             if not mirror:
                 # Compute request-local RoPE tile boundaries once inside Prompt;
                 # all layers share this tensor and its final sentinel is real R.
@@ -342,6 +385,30 @@ class WelmPrefillGraphAdapter:
             )
 
         runner.backend.capture_one(key, run_once, capture_inputs=fb)
+
+    def load_nextn_batch(self, batch):
+        """Stage one shifted token and one Target Mirror row per request."""
+        wait_for_layer_loads(self.runner.model_runner.token_to_kv_pool)
+        (key,) = self._keys(None, batch)
+        fb = self.nextn_batches[key.size]
+        b = self._real_bs(batch)
+        self.runner.raw_bs = self.runner.raw_num_tokens = b
+        fb.spec_info.hidden_states[:b].copy_(batch.spec_info.hidden_states)
+        fb.input_ids[:b].copy_(batch.spec_info.input_ids)
+        torch.sub(batch.seq_lens[:b], 1, out=fb.positions[:b])
+        fb.seq_lens[:b].copy_(batch.seq_lens[:b])
+        fb.req_pool_indices[:b].copy_(batch.req_pool_indices[:b])
+        if b < key.size:
+            fb.seq_lens[b:].zero_()
+            fb.req_pool_indices[b:].zero_()
+            fb.input_ids[b:].zero_()
+            fb.positions[b:].zero_()
+        md = self.metadata[key]
+        self.attn._update_flash_attn_decode_metadata(
+            fb, md, length_storage=self.storage
+        )
+        self.attn._prepare_flash_attn_graph_schedules(md, self.geometries[True])
+        return fb, SharedReadEnds.UNKNOWN
 
     def prepare_replay(self, batch, static_batch) -> SharedReadEnds:
         # Replay bypasses per-layer Python pool accessors. Order a pending
@@ -418,8 +485,17 @@ class WelmPrefillGraphAdapter:
 
     def replay(self, batch, static_batch):
         b = self._real_bs(batch)
-        prompt, mirror = self._keys(static_batch.input_ids.numel(), batch)
         backend = self.runner.backend
-        backend.replay(prompt, static_batch)
-        hidden = backend.replay(mirror, static_batch)
+        if self.nextn and self.read_done:
+            # Only the final NextN snapshot covers all EAGLE shared reads.
+            record_shared_read_done(self.runner.model_runner, self.runner.device_module)
+        for key in self._keys(static_batch.input_ids.numel(), batch):
+            hidden = backend.replay(key, static_batch)
+        if self.nextn:
+            # LAST keeps the pre-norm rows across replays, including when PD
+            # processes the preceding request after launching the next batch.
+            normalized, before_norm = hidden
+            return (normalized[:b], before_norm[:b].clone()), True
+        if isinstance(hidden, tuple):
+            return tuple(x[:b] for x in hidden), True
         return hidden[:b], True

@@ -640,16 +640,17 @@ def state_indices_per_entry(
     sub-pool's pages, any other entry its state type's payload (or None)."""
     from sglang.srt.disaggregation.base.conn import StateType
 
-    return [
-        (
-            window_payload(sub_pool)
-            if sub_pool is not None and st == StateType.SWA
-            else payloads[st]()
-            if st in payloads
-            else None
-        )
-        for st, sub_pool in zip(state_types, kv_args.state_sub_pools)
-    ]
+    # Resolve each shared window once per send or receive refresh.
+    windows = {}
+    indices = []
+    for st, sub_pool in zip(state_types, kv_args.state_sub_pools):
+        if sub_pool is not None and st == StateType.SWA:
+            if sub_pool not in windows:
+                windows[sub_pool] = window_payload(sub_pool)
+            indices.append(windows[sub_pool])
+        else:
+            indices.append(payloads[st]() if st in payloads else None)
+    return indices
 
 
 def all_reduce_flags(

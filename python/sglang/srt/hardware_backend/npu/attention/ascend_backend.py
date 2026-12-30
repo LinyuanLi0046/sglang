@@ -19,7 +19,11 @@ from sgl_kernel_npu.operators.attention import (
     paged_attention_mla,
 )
 
-from sglang.srt.configs.model_config import AttentionArch, is_deepseek_dsa
+from sglang.srt.configs.model_config import (
+    WELMV4_MODEL_ARCHS,
+    AttentionArch,
+    is_deepseek_dsa,
+)
 from sglang.srt.dllm.config import DllmConfig
 from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.npu.attention.ascend_torch_native_backend import (
@@ -73,6 +77,7 @@ from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import (
     get_flags,
+    get_memory,
     get_parallel,
     get_schedule,
     get_spec,
@@ -389,10 +394,11 @@ class AscendAttnBackend(AttentionBackend):
         self.speculative_step_id = speculative_step_id
         self.use_flash_attn = False
         self.welm_shared_read_enabled = False
+        self.welm_nextn_read_enabled = False
         self.speculative_step_offset_npu = torch.tensor(
             speculative_step_id + 1, device="npu"
         )
-        if "WeLMV4MoeForCausalLM" in (
+        if not WELMV4_MODEL_ARCHS.isdisjoint(
             getattr(model_runner.model_config.hf_config, "architectures", None) or ()
         ):
             if model_runner.kv_cache_dtype != torch.bfloat16:
@@ -407,11 +413,22 @@ class AscendAttnBackend(AttentionBackend):
             from sglang.srt.managers.utils import is_war_barrier_enabled
 
             self.use_flash_attn = True
-            self.welm_shared_read_enabled = (
+            early_read_done = (
                 is_war_barrier_enabled()
                 and not envs.SGLANG_FORCE_COARSE_WAR_BARRIER.get()
                 and get_schedule().launches_before_result
-                and model_runner.spec_algorithm.is_none()
+            )
+            self.welm_shared_read_enabled = (
+                early_read_done and model_runner.spec_algorithm.is_none()
+            )
+            memory = get_memory()
+            self.welm_nextn_read_enabled = (
+                early_read_done
+                and self.is_draft_worker
+                and model_runner.spec_algorithm.is_eagle()
+                and not memory.enable_lmcache
+                and not memory.enable_hierarchical_cache
+                and memory.hicache_storage_backend is None
             )
             self.supports_prefill_cuda_graph_max_context_size = True
             # Native Flash reads the device lengths on every graph replay.
@@ -671,6 +688,8 @@ class AscendAttnBackend(AttentionBackend):
         self.attn_cp_size = get_parallel().attn_cp_size
 
     def shared_read_ends(self, fm: ForwardMode) -> SharedReadEnds:
+        if self.welm_nextn_read_enabled and fm.is_draft_extend_v2():
+            return SharedReadEnds.PRE_REPLAY
         if self.use_flash_attn and fm.is_decode():
             if not self.welm_shared_read_enabled:
                 return SharedReadEnds.UNKNOWN
@@ -685,10 +704,11 @@ class AscendAttnBackend(AttentionBackend):
             and layer.sliding_window_size > -1
         )
 
-    def get_fused_kv_write_buffers(self, layer, forward_batch):
+    def get_fused_kv_write_buffers(self, layer, forward_batch, *, kv_layer=None):
         if not self.use_flash_attn:
             return None
-        kv_layer = self.kv_layers.read(layer.layer_id)
+        if kv_layer is None:
+            kv_layer = self.kv_layers.read(layer.layer_id)
         # A fused writer bypasses set_kv_buffer; only expose the known raw layout.
         if type(kv_layer.view) is not NPUMHATokenToKVPool:
             return None
@@ -1127,11 +1147,15 @@ class AscendAttnBackend(AttentionBackend):
         return ForwardMetadata()
 
     def _new_flash_attn_metadata(
-        self, bs: int, context: int, num_slots: Optional[int] = None
+        self, bs: int, context: int, num_slots: Optional[int] = None, *, width: int = 1
     ) -> ForwardMetadata:
         pages = (context + self.page_size - 1) // self.page_size
         table = torch.empty((bs, pages), dtype=torch.int32, device=self.device)
-        slots = torch.empty(bs if num_slots is None else num_slots, dtype=torch.int64, device=self.device)
+        slots = torch.empty(
+            bs * width if num_slots is None else num_slots,
+            dtype=torch.int64,
+            device=self.device,
+        )
         used = torch.empty(bs, dtype=torch.int32, device=self.device)
         return ForwardMetadata(
             block_tables=table,
@@ -1140,13 +1164,27 @@ class AscendAttnBackend(AttentionBackend):
             swa_out_cache_loc=torch.empty_like(slots) if self.is_hybrid_swa else None,
             seqused_q=used,
             seq_lens=torch.empty_like(used),
-            cu_seqlens_q=torch.arange(bs + 1, dtype=torch.int32, device=self.device),
+            cu_seqlens_q=torch.arange(
+                0, bs * width + 1, width, dtype=torch.int32, device=self.device
+            ),
             scatter_full=torch.empty_like(slots, dtype=torch.int32),
             scatter_swa=torch.empty_like(slots, dtype=torch.int32)
             if self.is_hybrid_swa
             else None,
-            real_tokens=bs,
+            max_q=width,
+            real_tokens=bs * width,
         )
+
+    @staticmethod
+    def _flash_attn_query_width(fb: ForwardBatch) -> int:
+        if fb.forward_mode.is_target_verify():
+            # WeLM MTP uses a linear chain (topk=1), so the native causal
+            # mask covers the entire contiguous verification window.
+            return fb.spec_info.num_tokens_per_req
+        if fb.forward_mode.is_decode_or_idle() or fb.forward_mode.is_draft_extend_v2():
+            # NextN queries only the last accepted row against frozen KV.
+            return 1
+        raise NotImplementedError(f"Unsupported WeLM Flash mode: {fb.forward_mode}")
 
     def _update_flash_attn_decode_metadata(
         self,
@@ -1155,15 +1193,34 @@ class AscendAttnBackend(AttentionBackend):
         *,
         length_storage: Optional[ForwardMetadata] = None,
     ):
+        extend = fb.forward_mode.is_draft_extend_v2()
+        write_locs = fb.out_cache_loc
+        history = None
+        if self.is_draft_worker:
+            write_locs = None
+            if self.welm_nextn_read_enabled and (extend or fb.forward_mode.is_extend()):
+                info = fb.ngram_embedding_info
+                if info is not None and info.draft_predecessors[1] is not None:
+                    history = info
+        elif write_locs is None:
+            # An idle rank replaying a verify graph must clear stale slots.
+            write_locs = fb.req_pool_indices[:0]
         self._prepare_flash_attn_decode_metadata(
             req_to_token=self.req_to_token,
             req_ids=fb.req_pool_indices,
             seq_lens=fb.seq_lens,
-            write_locs=fb.out_cache_loc,
+            write_locs=write_locs,
             swa_map=self.full_to_swa_index_mapping if self.is_hybrid_swa else None,
             metadata=forward_metadata,
             page_size=self.page_size,
             length_storage=length_storage,
+            is_verify=fb.forward_mode.is_target_verify(),
+            accepted=fb.spec_info.num_accept_tokens if extend else None,
+            extend_width=fb.spec_info.num_tokens_per_req if extend else 0,
+            token_table=history.token_table if history is not None else None,
+            predecessors=(
+                history.draft_predecessors if history is not None else (None, None)
+            ),
         )
         self.forward_metadata = forward_metadata
 
@@ -1197,28 +1254,30 @@ class AscendAttnBackend(AttentionBackend):
     def _init_flash_attn_graph_metadata(
         self, forward_batch: ForwardBatch, in_capture: bool
     ):
-        if not forward_batch.forward_mode.is_decode_or_idle():
-            raise NotImplementedError(
-                "WeLM Flash graph metadata currently supports target decode"
-            )
         bs = forward_batch.batch_size
         storage = self.flash_attn_graph_storage
         if in_capture:
+            width = self._flash_attn_query_width(forward_batch)
+            tokens = bs * width
+            cu_q = storage.cu_seqlens_q[: bs + 1]
             self.graph_metadata[bs] = ForwardMetadata(
                 block_tables=storage.block_tables[:bs],
                 block_tables_swa=(
                     storage.block_tables_swa[:bs] if self.is_hybrid_swa else None
                 ),
-                full_out_cache_loc_int64=storage.full_out_cache_loc_int64[:bs],
+                full_out_cache_loc_int64=storage.full_out_cache_loc_int64[:tokens],
                 swa_out_cache_loc=(
-                    storage.swa_out_cache_loc[:bs] if self.is_hybrid_swa else None
+                    storage.swa_out_cache_loc[:tokens] if self.is_hybrid_swa else None
                 ),
                 seqused_q=storage.seqused_q[:bs],
                 seq_lens=storage.seq_lens[:bs],
-                cu_seqlens_q=storage.cu_seqlens_q[: bs + 1],
-                scatter_full=storage.scatter_full[:bs],
-                scatter_swa=storage.scatter_swa[:bs] if self.is_hybrid_swa else None,
-                real_tokens=bs,
+                cu_seqlens_q=cu_q if width == 1 else cu_q * width,
+                scatter_full=storage.scatter_full[:tokens],
+                scatter_swa=storage.scatter_swa[:tokens]
+                if self.is_hybrid_swa
+                else None,
+                max_q=width,
+                real_tokens=tokens,
                 schedule_buffers={},
             )
         forward_metadata = self.graph_metadata[bs]
@@ -1236,16 +1295,16 @@ class AscendAttnBackend(AttentionBackend):
                 if fb.seq_lens_cpu is not None and bs
                 else self.req_to_token.shape[1]
             )
+        # The host bound can still refer to the prefix before verification.
+        if fb.forward_mode.is_target_verify() or fb.forward_mode.is_draft_extend_v2():
+            context += fb.spec_info.num_tokens_per_req
         context = max(1, min(context, self.req_to_token.shape[1]))
-        if fb.forward_mode.is_decode_or_idle():
+        if fb.forward_mode not in (ForwardMode.EXTEND, ForwardMode.MIXED):
+            width = self._flash_attn_query_width(fb)
             self._update_flash_attn_decode_metadata(
-                fb, self._new_flash_attn_metadata(bs, context)
+                fb, self._new_flash_attn_metadata(bs, context, width=width)
             )
             return
-        if fb.forward_mode not in (ForwardMode.EXTEND, ForwardMode.MIXED):
-            raise NotImplementedError(
-                "WeLM target Flash requires ordinary prefill or decode"
-            )
         locs = self.req_to_token[fb.req_pool_indices.long(), : context : self.page_size]
         columns = torch.arange(0, context, self.page_size, device=self.device)
         locs = locs.masked_fill(columns[None, :] >= fb.seq_lens[:, None], 0)
@@ -1361,7 +1420,7 @@ class AscendAttnBackend(AttentionBackend):
     def init_cuda_graph_state(self, max_bs: int, max_num_tokens: int):
         if self.use_flash_attn:
             self.flash_attn_graph_storage = self._new_flash_attn_metadata(
-                max_bs, self.req_to_token.shape[1]
+                max_bs, self.req_to_token.shape[1], num_slots=max_num_tokens
             )
             return
         if self.use_fused_sparse_kv:
@@ -5261,17 +5320,25 @@ class AscendAttnMultiStepDraftBackend:
         self.topk = topk
         self.speculative_num_steps = speculative_num_steps
 
+        # WeLM NextN reads a frozen prefix at every step. Keep the worker's
+        # indexed interface, but build and update the same Flash schedule once.
+        frozen = "WeLMV4MoeForCausalLMNextN" in (
+            getattr(model_runner.model_config.hf_config, "architectures", None) or ()
+        )
+        self._num_backends = 1 if frozen else speculative_num_steps
         self.attn_backends = []
-        for step_id in range(self.speculative_num_steps):
+        for step_id in range(self._num_backends):
             self.attn_backends.append(
                 self.backend_cls(model_runner, speculative_step_id=step_id)
             )
         self.needs_cpu_seq_lens = any(b.needs_cpu_seq_lens for b in self.attn_backends)
+        if frozen:
+            self.attn_backends *= speculative_num_steps
 
     def common_template(self, forward_batch: ForwardBatch, call_fn: int):
         assert forward_batch.spec_info is not None
 
-        for i in range(self.speculative_num_steps - 1):
+        for i in range(min(self.speculative_num_steps - 1, self._num_backends)):
             call_fn(i, forward_batch)
 
     def init_forward_metadata_out_graph(
@@ -5308,5 +5375,5 @@ class AscendAttnMultiStepDraftBackend:
         self.common_template(forward_batch, call_fn)
 
     def init_cuda_graph_state(self, max_bs, max_num_tokens):
-        for i in range(self.speculative_num_steps):
+        for i in range(self._num_backends):
             self.attn_backends[i].init_cuda_graph_state(max_bs, max_num_tokens)

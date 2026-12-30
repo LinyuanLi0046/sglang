@@ -771,23 +771,6 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                 f"got {type(model_runner.attn_backend).__name__}"
             )
 
-        # Static hidden_states buffer giving the captured graph a stable
-        # address; load_batch refreshes it from live spec_info at replay.
-        # Draft consumes aux-concatenated hidden states from the target
-        # (e.g. EAGLE3 stacks 3 target layers), so capture the pre-reduction
-        # width when the draft model exposes it.
-        if (
-            self._is_breakable_backend
-            and model_runner.is_draft_worker
-            and model_runner.spec_algorithm.is_eagle()
-        ):
-            hidden_dim = get_draft_input_from_target_hidden_dim(model_runner)
-            with torch.device(self.device):
-                self.static_draft_hidden_states = torch.zeros(
-                    (self.max_num_tokens, hidden_dim),
-                    dtype=model_runner.dtype,
-                )
-
         # Some attention backends (e.g. DSV4) opt into a captured-metadata
         # contract under BCG: capture-time builds a per-bucket metadata
         # object the backend then refreshes in place at replay. We honor
@@ -841,6 +824,20 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             self.welm_prefill_graph = WelmPrefillGraphAdapter(
                 self, prefill_config.welm_mirror_bs
             )
+
+        # Static hidden_states buffer giving the captured graph a stable
+        # address. WeLM's Mirror tail passes one row per request.
+        if is_breakable_eagle_draft:
+            rows = (
+                self.welm_prefill_graph.buckets[-1]
+                if self.welm_prefill_graph is not None
+                else self.max_num_tokens
+            )
+            hidden_dim = get_draft_input_from_target_hidden_dim(model_runner)
+            with torch.device(self.device):
+                self.static_draft_hidden_states = torch.zeros(
+                    (rows, hidden_dim), dtype=model_runner.dtype
+                )
 
         # DCP extend attention reads KV through a gather buffer in attn_dcp_metadata.
         self._dcp_extend_active = get_parallel().attn_dcp_size > 1 and hasattr(
@@ -2210,6 +2207,8 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         self, forward_batch: ForwardBatch, **kwargs
     ) -> tuple[ForwardBatch, SharedReadEnds]:
         """Pad, fill static buffers, and prepare replay metadata and its read end."""
+        if self.welm_prefill_graph is not None and self.welm_prefill_graph.nextn:
+            return self.welm_prefill_graph.load_nextn_batch(forward_batch)
         num_tokens = len(forward_batch.input_ids)
         static_num_tokens = self._pad_to_bucket(num_tokens, self.capture_num_tokens)
         if getattr(self, "enable_cp_bcg_capture", False) and is_cp_active(

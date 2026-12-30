@@ -21,7 +21,11 @@ from sglang.srt.layers.dp_attention import (
 )
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.managers.overlap_utils import spec_relay_bypass_enabled
-from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+from sglang.srt.model_executor.forward_batch_info import (
+    ForwardBatch,
+    NgramEmbeddingInfo,
+    build_welm_layer_row_metadata,
+)
 from sglang.srt.model_executor.forward_context import ForwardContext, forward_context
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
 from sglang.srt.model_executor.input_buffers import ForwardInputBuffers
@@ -103,6 +107,7 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
     _runtime_optimization: bool = False
     kv_reuse_guard = None
     _pd_reuse_needs_full_replay: bool = False
+    _welm_history: Optional[NgramEmbeddingInfo] = None
 
     def __init__(
         self,
@@ -158,6 +163,13 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
         self.captured_req_width = resolve_num_tokens_per_req(phase="draft_extend")
         self.max_bs = max(self.capture_bs)
         self.max_num_token = self.max_bs * self.captured_req_width
+
+        if getattr(eagle_worker, "is_welm_nextn", False):
+            ngram = model_runner.ngram_embedding_manager
+            self._welm_history = ngram.create_welm_draft_history(
+                self.max_bs,
+                snapshot=getattr(self.attn_backend, "welm_nextn_read_enabled", False),
+            )
 
         self.draft_extend_attn_backend.init_cuda_graph_state(
             self.max_bs, self.max_num_token
@@ -522,6 +534,12 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
             spec_info=spec_info,
             capture_hidden_mode=CaptureHiddenMode.LAST,
         )
+        forward_batch.ngram_embedding_info = self._welm_history
+        if getattr(self.eagle_worker, "is_welm_nextn", False):
+            # Capture calls the model directly. NextN has already selected B rows.
+            forward_batch.welm_row_metadata = build_welm_layer_row_metadata(
+                [bs] * self.attn_dp_size
+            )
         self.model_runner.runner_ids.bind_runner_slots(forward_batch)
 
         if self.buffers.dsa_seed_topk_capture is not None:
@@ -749,6 +767,7 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
             # Virtual input stays separate from the backend's physical buffer.
             mamba_track_indices=track_indices(buffers.mamba_track_indices, bs),
             spec_info=forward_batch.spec_info,
+            ngram_embedding_info=self._welm_history,
         )
         self.draft_extend_attn_backend.init_forward_metadata_out_graph(fb_view)
 

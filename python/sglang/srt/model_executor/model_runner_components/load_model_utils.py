@@ -387,6 +387,7 @@ def load_model_with_memory_saver(
     monkey_patch_vllm_parallel_state()
 
     if device == "npu" and get_exec().moe.moe_ascend_ops_config:
+        from sglang.srt.configs.model_config import WELMV4_MODEL_ARCHS
         from sglang.srt.layers.moe import get_moe_a2a_backend, get_moe_ascend_ops_config
 
         ops = get_moe_ascend_ops_config()
@@ -394,11 +395,11 @@ def load_model_with_memory_saver(
         if (
             (ops.decode in ("allreduce", "allgather") or ops.mirror is not None)
             and get_moe_a2a_backend().is_ascend_ops()
-            and "WeLMV4MoeForCausalLM" not in architectures
+            and WELMV4_MODEL_ARCHS.isdisjoint(architectures)
         ):
             raise ValueError(
                 "--moe-ascend-ops-config decode=allreduce/allgather and the "
-                f"mirror field require WeLMV4MoeForCausalLM, got {architectures}"
+                f"mirror field require a WeLMv4 target or draft, got {architectures}"
             )
 
     if not is_draft_worker:

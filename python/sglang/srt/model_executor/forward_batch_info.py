@@ -74,7 +74,7 @@ from sglang.srt.runtime_context import (
     get_parallel,
     mamba_cache_chunk_size,
 )
-from sglang.srt.speculative.spec_info import SpecInputType
+from sglang.srt.speculative.spec_info import SpecInputType, SpeculativeAlgorithm
 from sglang.srt.utils import (
     is_cpu,
     is_cuda,
@@ -104,7 +104,7 @@ if TYPE_CHECKING:
     from sglang.srt.model_executor.model_runner import ModelRunner
     from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
     from sglang.srt.speculative.ragged_verify import RaggedVerifyLayout
-    from sglang.srt.speculative.spec_info import SpecInput, SpeculativeAlgorithm
+    from sglang.srt.speculative.spec_info import SpecInput
 
 # Warn-once flag for the deprecated skip_attn_backend_init kwarg; see
 # ForwardBatch.apply_deprecated_skip_attn_backend_init.
@@ -452,7 +452,7 @@ def prepare_welm_row_metadata(
     forward_batch: ForwardBatch, model_runner: ModelRunner
 ) -> None:
     """Prepare final row geometry after padding, or from a capture/warmup batch."""
-    model = getattr(model_runner.model, "model", None)
+    model = getattr(getattr(model_runner, "model", None), "model", None)
     if not hasattr(model, "has_mirror_tail"):
         return
     normal_rows = (
@@ -461,6 +461,10 @@ def prepare_welm_row_metadata(
         or [forward_batch._forward_num_tokens()]
     )
     mirror_num_requests = forward_batch.welm_mirror_num_requests
+    if getattr(forward_batch.spec_info, "select_index", None) is not None:
+        # NextN selects one row per verify window after attention-TP alignment.
+        width = forward_batch.spec_info.num_tokens_per_req
+        normal_rows = [n // width for n in normal_rows]
     if mirror_num_requests is None and get_parallel().attn_dp_size == 1:
         from sglang.srt.layers.logits_processor import extend_reads_input_logprobs
 
@@ -515,7 +519,7 @@ class DSV4OutCacheLoc:
 
 @dataclass
 class NgramEmbeddingInfo:
-    """Ngram embedding state for LongCat models."""
+    """Ngram embedding state for LongCat and WeLM models."""
 
     token_table: torch.Tensor
     column_starts: torch.Tensor
@@ -525,6 +529,11 @@ class NgramEmbeddingInfo:
     # Mask marking chunked (not-yet-finished) prefill requests whose sampled
     # pseudo next-token must NOT be written into the token table.
     skip_token_table_update: Optional[torch.Tensor] = None
+    # WeLM's linear MTP draft keeps proposals out of the committed token table.
+    draft_predecessors: tuple[Optional[torch.Tensor], Optional[torch.Tensor]] = (
+        None,
+        None,
+    )
 
     @classmethod
     def create(
@@ -1412,6 +1421,15 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             if _is_npu and ret.forward_mode.is_target_verify():
                 # Stage verify tokens before NPU ngram lookup reads the token table.
                 model_runner.ngram_embedding_manager.prepare_for_verify(ret)
+            elif (
+                ret.forward_mode.is_mixed()
+                and model_runner.ngram_embedding_manager.use_welm_token_table_kernels
+                and not model_runner.is_draft_worker
+                and model_runner.spec_algorithm is SpeculativeAlgorithm.EAGLE
+            ):
+                model_runner.ngram_embedding_manager.prepare_welm_mtp(
+                    ret, batch.num_prefill_rows()
+                )
 
         if model_runner.model_config.model_is_mrope:
             if spec_mrope_positions is not None:
@@ -2347,7 +2365,11 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
                 spec_info.topk_index = self._pad_tensor_to_size(
                     spec_info.topk_index, bs
                 )
-            if spec_info.hidden_states is not None:
+            # A trimmed WeLM prompt already has one hidden row per request.
+            mirror = self.welm_mirror_num_requests
+            if spec_info.hidden_states is not None and (
+                mirror is None or mirror[dp_slot_in(mirror)] == 0
+            ):
                 spec_info.hidden_states = self._pad_tensor_to_size(
                     spec_info.hidden_states, num_tokens
                 )

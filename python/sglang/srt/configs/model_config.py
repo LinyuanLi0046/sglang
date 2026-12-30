@@ -89,6 +89,8 @@ MIMO_V2_MODEL_ARCHS = (
 )
 MIMO_V2_MULTIMODAL_ARCHS = ("MiMoV2ForCausalLM",)
 
+WELMV4_MODEL_ARCHS = frozenset({"WeLMV4MoeForCausalLM", "WeLMV4MoeForCausalLMNextN"})
+
 BAILING_MULTI_GATE_MM_ARCHS = frozenset(
     {
         "BailingMMNativeForConditionalGeneration",
@@ -1228,6 +1230,15 @@ class ModelConfig:
 
         from sglang.srt.configs.dots3 import Dots3Config
 
+        if is_draft_model and _hf_arch(self.hf_config) == "WeLMV4MoeForCausalLM":
+            config = self.hf_config
+            if getattr(config, "num_nextn_predict_layers", None) != 1:
+                raise ValueError("WeLMv4 MTP requires num_nextn_predict_layers=1.")
+            # Layerwise checkpoint metadata remains indexed after the target layers.
+            config.num_target_hidden_layers = config.num_hidden_layers
+            config.num_hidden_layers = config.num_nextn_predict_layers
+            config.architectures[0] = "WeLMV4MoeForCausalLMNextN"
+
         if is_draft_model and isinstance(self.hf_text_config, Dots3Config):
             self.hf_config.architectures[0] = (
                 self.hf_text_config.configure_draft_model()
@@ -1488,9 +1499,8 @@ class ModelConfig:
                     )
                 )
 
-        if (
-            self.is_hybrid_swa
-            and "WeLMV4MoeForCausalLM" in self.hf_config.architectures
+        if self.is_hybrid_swa and not WELMV4_MODEL_ARCHS.isdisjoint(
+            self.hf_config.architectures
         ):
             self.is_hybrid_swa = bool(self.swa_attention_layer_ids)
 
@@ -3083,7 +3093,7 @@ def _is_listed_hybrid_swa_model(
     hf_text_config: Optional[PretrainedConfig] = None,
 ):
     hybrid_swa_archs = {
-        "WeLMV4MoeForCausalLM",
+        *WELMV4_MODEL_ARCHS,
         "BeamForCausalLM",
         "Llama4ForConditionalGeneration",
         "DeepseekV4ForCausalLM",
@@ -3198,9 +3208,11 @@ def get_hybrid_layer_ids(
     hf_text_config: PretrainedConfig,
 ):
     num_hidden_layers = hf_text_config.num_hidden_layers
-    if "WeLMV4MoeForCausalLM" in model_architectures:
+    if not WELMV4_MODEL_ARCHS.isdisjoint(model_architectures):
         windows = get_welmv4_layerwise_sliding_windows(
-            hf_text_config, context_len=getattr(hf_text_config, "context_len", None)
+            hf_text_config,
+            context_len=getattr(hf_text_config, "context_len", None),
+            layer_offset=getattr(hf_text_config, "num_target_hidden_layers", 0),
         )
         return (
             [i for i, window in enumerate(windows) if window >= 0],

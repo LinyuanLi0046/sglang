@@ -178,8 +178,45 @@ class NgramEmbeddingManager:
             batch_size=forward_batch.batch_size,
         )
 
+    def create_welm_draft_history(self, bs: int, *, snapshot: bool = False):
+        if not self.use_welm_token_table_kernels:
+            return None
+        from sglang.srt.model_executor.forward_batch_info import NgramEmbeddingInfo
+
+        info = NgramEmbeddingInfo.create(self.table, bs, self.table.device)
+        if snapshot:
+            # Only the final graph can release WAR before replay.
+            info.draft_predecessors = self.table.new_empty((2, bs)).unbind()
+        return info
+
+    def prepare_welm_mtp(
+        self, forward_batch: ForwardBatch, num_prefill_rows: int = 0
+    ) -> None:
+        """Stage the verify chain or replace rejected proposals with mixed decode tails."""
+        from sglang.kernels.welm_kernels_npu.token_table import (
+            welmv4_token_table_decode_update_npu,
+        )
+
+        tokens = forward_batch.input_ids
+        rows = forward_batch.req_pool_indices
+        count = forward_batch.batch_size - num_prefill_rows
+        if forward_batch.forward_mode.is_mixed():
+            # Each decode tail extends its accepted prefix by one bonus token.
+            tokens = tokens[-count:]
+            rows = rows[num_prefill_rows:]
+            starts = forward_batch.extend_prefix_lens[num_prefill_rows:]
+            width = 1
+        else:
+            starts = forward_batch.seq_lens
+            width = forward_batch.spec_info.draft_token_num
+        welmv4_token_table_decode_update_npu(
+            self.table, tokens, rows, starts, None, batch_size=count, width=width
+        )
+
     def prepare_for_verify(self, forward_batch: ForwardBatch) -> None:
         """Stage a linear verify chain; the next round overwrites its rejected tail."""
+        if self.use_welm_token_table_kernels:
+            return self.prepare_welm_mtp(forward_batch)
         info = forward_batch.ngram_embedding_info
         _update_token_table(
             tokens=forward_batch.input_ids.to(self.table.dtype),

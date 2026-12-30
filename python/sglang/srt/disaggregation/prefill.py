@@ -202,17 +202,20 @@ class _DeviceRows:
     """Device state rows for a host-index sender: the send takes an async host
     copy, and the page-move ledger takes the device ids."""
 
-    __slots__ = ("ids",)
+    __slots__ = ("ids", "host")
 
     def __init__(self, ids: torch.Tensor):
         self.ids = ids
+        self.host = None
 
 
 def _rows_on_host(payload):
     if isinstance(payload, list):
         return [_rows_on_host(part) for part in payload]
     if isinstance(payload, _DeviceRows):
-        return async_d2h(payload.ids).numpy()
+        if payload.host is None:
+            payload.host = async_d2h(payload.ids).numpy()
+        return payload.host
     return payload
 
 

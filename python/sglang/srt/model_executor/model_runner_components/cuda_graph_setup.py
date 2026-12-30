@@ -711,7 +711,9 @@ def capture_prefill_graph(
         ):
             log_info_on_rank0(
                 logger,
-                "WeLM prefill graphs require native Flash, a Mirror tail, breakable BF16/ModelSlim execution, and no speculation, LoRA or two-batch overlap. Using eager prefill.",
+                "Using eager WeLM prefill. Graphs require breakable execution, "
+                "native Flash, a Mirror tail, BF16/ModelSlim and no LoRA or TBO. "
+                "Speculative decoding requires bundled MTP for graph capture.",
             )
             return result(eager_runner)
 

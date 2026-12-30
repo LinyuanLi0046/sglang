@@ -184,6 +184,8 @@ def _prefill_graph_max_tokens(graph_runner: Optional[BaseRunner]) -> int:
 
 
 class EagleDraftWorker(EagleDraftWorkerBase):
+    is_welm_nextn = False
+
     # Always-present draft dispatch. init_attention_backends resolves it before
     # graph capture; the class default keeps __new__-based test harnesses on stock.
     draft_runtime: eagle_megakernel.EagleDraftRuntime = (
@@ -247,6 +249,9 @@ class EagleDraftWorker(EagleDraftWorkerBase):
 
         # Alias for better readability
         self.draft_runner = self.draft_worker.model_runner
+        self.is_welm_nextn = _is_npu and getattr(
+            self.draft_runner.model, "is_welm_nextn", False
+        )
         self._init_dsa_index_share_state()
         # Eager draft-extend seed buffer (graph paths use their own static ones).
         self.dsa_extend_topk_buf: Optional[torch.Tensor] = None
@@ -291,6 +296,13 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         )
         if not self.target_embed_and_head_shared:
             self._share_target_embed_and_head()
+        if self.is_welm_nextn:
+            # NextN reads the target's token history but has its own KV pool.
+            target = self.target_worker.model_runner
+            self.draft_runner.ngram_embedding_manager = target.ngram_embedding_manager
+            target.model.bind_mtp_cache(
+                self.draft_runner.model, self.draft_runner.token_to_kv_pool
+            )
         self._init_draft_probs_vocab_scatter()
         # The draft samples over its own logits: a hot-token map narrows them below the
         # target vocabulary, to widths the fused kernel may not take.
@@ -925,6 +937,11 @@ class EagleDraftWorker(EagleDraftWorkerBase):
 
         # Forward multiple steps
         scores = None
+        oe = forward_batch.ngram_embedding_info if self.is_welm_nextn else None
+        if oe is not None:
+            # The bonus replaces any rejected tail at seq_lens. The first
+            # proposal's second predecessor is the last committed table token.
+            predecessors = (spec_info.bonus_tokens, None)
         with IndexTopKShareState.mtp_iteration(
             forward_batch,
             enabled=self.index_share_for_mtp_iteration,
@@ -944,6 +961,9 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                 if i == self.speculative_num_steps - 1:
                     break
 
+                if oe is not None:
+                    oe.draft_predecessors = predecessors
+                    predecessors = (input_ids, predecessors[0])
                 forward_batch.input_ids = input_ids
                 forward_batch.out_cache_loc = out_cache_loc[i]
                 spec_info.hidden_states = hidden_states
@@ -1149,11 +1169,23 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                 iteration_ids=iteration_ids,
             )
 
-        # Construct input_ids
+        # Chunked-prefill-aware tail tokens (see PR #26329).
+        tail_tokens = None
         if not batch.forward_mode.is_idle():
-            # Chunked-prefill-aware tail tokens (see PR #26329).
             tail_tokens = _eagle_prefill_tail_tokens(batch, next_token_ids)
-
+        if (
+            self.is_welm_nextn
+            and tail_tokens is not None
+            and mm_input_embeds is None
+            and batch.input_embeds is None
+            and batch.replace_embeds is None
+            and target_hidden_states.shape[0] == batch.batch_size()
+        ):
+            # Mirror selected B rows. Keep the T-token layout for DP and graph
+            # voting. For one-token extends the tails are also the full input.
+            if batch.input_ids.numel() == batch.batch_size():
+                batch.input_ids = tail_tokens
+        elif tail_tokens is not None:
             new_input_ids = torch.empty_like(batch.input_ids)
             if mm_input_embeds is not None:
                 # Rotate mm embeddings the same way as input_ids: shift left by
@@ -1174,6 +1206,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                 pt += extend_len
             assert pt == batch.input_ids.numel()
             batch.input_ids = new_input_ids
+            tail_tokens = None
             if mm_input_embeds is not None:
                 mm_input_embeds = rotated_mm
 
@@ -1183,6 +1216,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             next_token_ids=next_token_ids,
             mm_input_embeds=mm_input_embeds,
             iteration_ids=iteration_ids,
+            tail_tokens=tail_tokens,
         )
 
     def _can_split_prefill_draft_extend(self) -> bool:
@@ -1272,11 +1306,11 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         mm_input_embeds: Optional[torch.Tensor],
         iteration_ids: Optional[IterationIds] = None,
         write_cols: Optional[Cols] = None,
+        tail_tokens: Optional[torch.Tensor] = None,
     ) -> EagleDraftInput:
-        # Draft-extend spec_info for the extend forward; carries only
-        # hidden_states + shape info.
         batch.spec_info = EagleDraftExtendInput(
             hidden_states=target_hidden_states,
+            input_ids=tail_tokens,
             # draft mode is same with decode mode, only 1 token per req
             num_tokens_per_req=1,
             num_tokens_for_logprob_per_req=1,
@@ -1423,10 +1457,13 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             # accept_lens includes the bonus token; correct drafts exclude it.
             num_correct_drafts=num_correct_drafts,
             num_accept_tokens=batch_result.accept_lens,
+            select_index=select_index if self.is_welm_nextn else None,
             # Draft-extend fills the whole tree width (num_draft_tokens) per req,
             # not num_steps + 1, so DP MLP-sync padding stays consistent for topk > 1.
             num_tokens_per_req=self.speculative_num_draft_tokens,
-            num_tokens_for_logprob_per_req=self.speculative_num_draft_tokens,
+            num_tokens_for_logprob_per_req=(
+                1 if self.is_welm_nextn else self.speculative_num_draft_tokens
+            ),
         )
         # Prepare for draft extend in a separate stream
         if self.plan_stream:
@@ -1506,6 +1543,9 @@ class EagleDraftWorker(EagleDraftWorkerBase):
 
         # Reorganize the spec info for the next batch
         if not can_run_decode_cuda_graph:
+            # A draft selecting before attention only needs DP padding removed.
+            if self.is_welm_nextn:
+                select_index = slice(0, select_index.numel())
             draft_logits_output.next_token_logits = (
                 draft_logits_output.next_token_logits[select_index]
             )
@@ -1641,6 +1681,23 @@ class EAGLEWorkerV2(BaseSpecWorker):
             )
 
         self.plan_stream, self.plan_stream_ctx = get_plan_stream(self.device)
+
+    @property
+    def draft_window_reaches(self) -> dict[str, int]:
+        draft = self._draft_worker
+        if not getattr(draft, "is_welm_nextn", False):
+            return {}
+        from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
+
+        # A multi-step draft queries L-1 against the frozen prefix.
+        if self.speculative_num_steps <= 1 and self.adaptive_controller is None:
+            return {}
+        runner = draft.draft_runner
+        router = runner.token_to_kv_pool.layer_router
+        if not router.routes_to(IdSpaceKind.SLIDING_WINDOW):
+            return {}
+        name = router.storage_name(IdSpaceKind.SLIDING_WINDOW)
+        return {name: runner.sliding_window_size + 1}
 
     @property
     def last_shared_read_runner(self):

@@ -21,7 +21,10 @@ from sglang.srt.layers.dp_attention import (
     set_is_extend_in_batch,
 )
 from sglang.srt.managers.overlap_utils import spec_relay_bypass_enabled
-from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+from sglang.srt.model_executor.forward_batch_info import (
+    ForwardBatch,
+    NgramEmbeddingInfo,
+)
 from sglang.srt.model_executor.forward_context import ForwardContext, forward_context
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
 from sglang.srt.model_executor.input_buffers import ForwardInputBuffers
@@ -116,6 +119,8 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
     the parent's capture() / backend contract is satisfied.
     """
 
+    _welm_history: Optional[NgramEmbeddingInfo] = None
+
     def __init__(
         self,
         eagle_worker: EagleDraftWorker,
@@ -173,6 +178,9 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
         self.captured_req_width = resolve_num_tokens_per_req(phase="draft_decode")
         self.max_bs = max(self.capture_bs)
         self.max_num_token = self.max_bs * self.captured_req_width
+        if getattr(eagle_worker, "is_welm_nextn", False):
+            ngram = model_runner.ngram_embedding_manager
+            self._welm_history = ngram.create_welm_draft_history(self.max_bs)
 
         # Attention backend init
         self.draft_attn_backend.init_cuda_graph_state(self.max_bs, self.max_num_token)
@@ -563,6 +571,16 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
                 spec_info.capture_hidden_mode if spec_info else CaptureHiddenMode.NULL
             ),
         )
+        if self.require_mlp_tp_gather and getattr(
+            self.eagle_worker, "is_welm_nextn", False
+        ):
+            # WeLM needs each DP slice, but the graph already padded the inputs.
+            forward_batch.global_num_tokens_padded_cpu = global_num_tokens_cpu
+        if self._welm_history is not None:
+            forward_batch.ngram_embedding_info = self._welm_history
+            # Draft inputs come from topk_index. Reuse the spare input_ids
+            # buffer for the per-request bonus across graph replays.
+            spec_info.bonus_tokens = buffers.input_ids[:num_seqs]
         self.model_runner.runner_ids.bind_runner_slots(forward_batch)
         if (
             self.make_draft_step_fold is not None
@@ -732,6 +750,9 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
             forward_batch.positions,
             forward_batch.req_pool_indices,
         ]
+        if self._welm_history is not None:
+            copy_dsts.append(buffers.input_ids[:raw_bs])
+            copy_srcs.append(forward_batch.spec_info.bonus_tokens)
         if not _topk_in_place(forward_batch.spec_info, buffers):
             copy_dsts += [buffers.topk_p[:raw_bs], buffers.topk_index[:raw_bs]]
             copy_srcs += [

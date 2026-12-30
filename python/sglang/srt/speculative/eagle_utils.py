@@ -45,10 +45,11 @@ from sglang.srt.utils import (
     is_cpu,
     is_cuda,
     is_hip,
+    is_npu,
     is_xpu,
 )
 from sglang.srt.utils.async_probe import maybe_detect_nan, maybe_detect_oob
-from sglang.srt.utils.device import is_pin_memory_available
+from sglang.srt.utils.device import async_h2d_stack, is_pin_memory_available
 
 if TYPE_CHECKING:
     from sglang.srt.layers.logits_processor import LogitsProcessorOutput
@@ -64,6 +65,7 @@ if TYPE_CHECKING:
 
 _is_cuda = is_cuda()
 _is_hip = is_hip()
+_is_npu = is_npu()
 _is_xpu = is_xpu()
 _is_cpu = is_cpu()
 _COMPACT_VERIFY_SAMPLING = envs.SGLANG_OPT_SPEC_COMPACT_VERIFY_SAMPLING.get()
@@ -1339,16 +1341,22 @@ def eagle_prepare_for_decode(batch: ScheduleBatch):
     if batch.seq_lens_cpu is None:
         batch.max_seq_len_host = int(cur_kv_lens_cpu.max())
 
-    # non_blocking H2D: a blocking .to() syncs the schedule stream, which the WAR
-    # barrier has chained to the prev forward -> host stalls a full forward.
-    cur_kv_lens_device = cur_kv_lens_cpu.to(device=batch.device, non_blocking=True)
-    nxt_kv_lens_device = nxt_kv_lens_cpu.to(device=batch.device, non_blocking=True)
+    if _is_npu:
+        # Only page growth needs device lengths. A pageable H2D can stall the
+        # scheduler behind the previous forward even with non_blocking=True.
+        cur_kv_lens, nxt_kv_lens = cur_kv_lens_cpu, nxt_kv_lens_cpu
+        if num_new_tokens:
+            cur_kv_lens, nxt_kv_lens = async_h2d_stack(
+                [cur_kv_lens_cpu, nxt_kv_lens_cpu], device=batch.device
+            ).unbind(0)
+    else:
+        cur_kv_lens = cur_kv_lens_cpu.to(device=batch.device, non_blocking=True)
+        nxt_kv_lens = nxt_kv_lens_cpu.to(device=batch.device, non_blocking=True)
+
     tree_cache = batch.tree_cache
     req_to_token_pool = batch.req_to_token_pool
     req_pool_indices = batch.req_pool_indices
     reqs = batch.reqs
-    cur_kv_lens = cur_kv_lens_device
-    nxt_kv_lens = nxt_kv_lens_device
     alloc_for_spec_decode(
         tree_cache,
         req_to_token_pool,

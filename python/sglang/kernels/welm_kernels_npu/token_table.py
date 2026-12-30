@@ -66,8 +66,9 @@ def _welmv4_token_table_decode_update_kernel(
     num_tasks,
     HAS_SKIP_MASK: tl.constexpr,
     BLOCK_B: tl.constexpr,
+    WIDTH: tl.constexpr,
 ):
-    """Write one sampled token per real request, honoring chunk skip state."""
+    """Write a sampled token or a fixed-width verify chain per real request."""
     pid = tl.program_id(0)
     program_count = tl.num_programs(0)
     tasks_per_program = (num_tasks + program_count - 1) // program_count
@@ -76,7 +77,8 @@ def _welmv4_token_table_decode_update_kernel(
     base_offsets = tl.arange(0, BLOCK_B)
 
     for task_idx in range(task_start, task_end):
-        req_indices = task_idx * BLOCK_B + base_offsets
+        tokens = task_idx * BLOCK_B + base_offsets
+        req_indices = tokens // WIDTH
         real_mask = req_indices.to(tl.float32) < batch_size
         if HAS_SKIP_MASK:
             skip = tl.load(
@@ -90,7 +92,8 @@ def _welmv4_token_table_decode_update_kernel(
         columns = tl.load(
             seq_lens_ptr + req_indices, mask=real_mask, other=0
         ).to(tl.int32)
-        values = tl.load(next_token_ids_ptr + req_indices, mask=real_mask, other=0)
+        columns += tokens - req_indices * WIDTH
+        values = tl.load(next_token_ids_ptr + tokens, mask=real_mask, other=0)
         update_mask = (
             real_mask & (~skip) & (columns.to(tl.float32) < context_len)
         )
@@ -144,11 +147,12 @@ def welmv4_token_table_decode_update_npu(
     *,
     batch_size: int,
     block_b: int = 16,
+    width: int = 1,
 ) -> None:
-    """Update one sampled token per real request; ignore graph padding rows."""
+    """Update real request history before graph padding, without a token cast."""
     if batch_size == 0:
         return
-    num_tasks = triton.cdiv(batch_size, block_b)
+    num_tasks = triton.cdiv(batch_size * width, block_b)
     # A compile-time flag removes the skip load for normal decode. Triton still
     # needs a pointer argument, so next_token_ids is an unused safe placeholder.
     skip_mask_ptr = next_token_ids if skip_mask is None else skip_mask
@@ -165,4 +169,5 @@ def welmv4_token_table_decode_update_npu(
         num_tasks,
         HAS_SKIP_MASK=skip_mask is not None,
         BLOCK_B=block_b,
+        WIDTH=width,
     )

@@ -771,13 +771,13 @@ class StaticKVStorage:
         return self._states().wire_entries
 
     def entry_sub_pool(self, entry: WireEntry) -> Optional[str]:
-        """See `KVStorage.entry_sub_pool`: a static pool's entries are slices
-        of its pools, not sub-pools."""
+        """Target and NextN SWA regions can share the static window's page IDs."""
+        if entry.state_type == self._states().shared_window_type:
+            return _WINDOW
         return None
 
     def entry_sub_pools(self) -> Tuple[Optional[str], ...]:
-        """See `KVStorage.entry_sub_pools`: a static pool's entries are slices
-        of its pools, none of them a sub-pool."""
+        """Static checksum rows still come from a single window pool."""
         return ()
 
     def entry_wire_key(self, entry: WireEntry) -> Optional[str]:
@@ -875,6 +875,7 @@ class StaticKVStorage:
 class _StaticStateEntries(msgspec.Struct, frozen=True, kw_only=True):
     owner_view: Any
     regions: Dict[str, Region]
+    shared_window_type: Optional[str]
     # A state entry's view, for the entries that have one, read when asked.
     views: Dict[str, Callable[[], Any]]
     wire_entries: Tuple[WireEntry, ...]
@@ -939,10 +940,13 @@ def _static_state_entries(
         MiniMaxSparseKVPool,
     )
     from sglang.srt.mem_cache.qsa_kv_pool import QSATokenToKVPool
+    from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
+    from sglang.srt.runtime_context import process_model_config
 
     entries: List[Tuple[Any, Region, Any]] = []
     types: List[Any] = []
     owner_view = token_to_kv_pool
+    shared_window_type = None
 
     def add(
         state_type,
@@ -1038,6 +1042,33 @@ def _static_state_entries(
                 # with window state keeps a window pool of its own.
                 view=lambda: token_to_kv_pool.swa_kv_pool,
             )
+            # NextN shares SWA indices but needs its own K-then-V entry.
+            if (
+                is_npu()
+                and isinstance(draft_token_to_kv_pool, SWAKVPool)
+                and not draft_token_to_kv_pool.full_layer_nums
+                and "WeLMV4MoeForCausalLM"
+                in (process_model_config().hf_config.architectures or ())
+            ):
+                mapping = token_to_kv_pool.full_to_swa_index_mapping
+                target = token_to_kv_pool.swa_kv_pool
+                draft = draft_token_to_kv_pool.swa_kv_pool
+                if (
+                    mapping is None
+                    or mapping is not draft_token_to_kv_pool.full_to_swa_index_mapping
+                    or draft.page_size != target.page_size
+                    or draft.dtype != target.dtype
+                    or draft.head_num != target.head_num
+                    or draft.kv_cache_layout != swa_kv_layout
+                ):
+                    raise ValueError("WeLM NextN needs shared SWA indices and layout")
+                add(
+                    StateType.SWA,
+                    *draft_token_to_kv_pool.get_state_buf_infos(),
+                    kv_layout=swa_kv_layout,
+                    view=lambda: draft,
+                )
+                shared_window_type = StateType.SWA
             # MXFP8 KV: each sub-pool's block scales ride as their own component
             # so they inherit the index payload of the KV they describe.
             # Only a pool with a window sub-pool owns a full sub-pool here;
@@ -1356,6 +1387,8 @@ def _static_state_entries(
 
     regions = {}
     views = {}
+    if shared_window_type is not None:
+        views[_WINDOW] = lambda: token_to_kv_pool.swa_kv_pool
     wire_entries = []
     for i, (state_type, region, view) in enumerate(entries):
         key = f"state{i}"
@@ -1366,6 +1399,7 @@ def _static_state_entries(
     return _StaticStateEntries(
         owner_view=owner_view,
         regions=regions,
+        shared_window_type=shared_window_type,
         views=views,
         wire_entries=tuple(wire_entries),
     )

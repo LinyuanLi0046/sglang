@@ -928,6 +928,9 @@ def prepare_mlp_sync_batch_raw(
             # Both graph keys are rank-coupled, including when EP owns dispatch
             # and the regular MLP path would retain only the local counts.
             require_mlp_tp_gather = True
+            if draft_require_mlp_tp_gather is not None:
+                # The first NextN graph uses the same global Mirror bucket.
+                draft_require_mlp_tp_gather = True
             mirror_rows = mlp_sync_info.global_mirror_num_requests
             if 0 in mirror_rows:
                 # A successful vote leaves only convertible decode ranks at 0.

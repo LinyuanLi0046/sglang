@@ -214,7 +214,7 @@ def prepare_mirror_query(attention, positions, hidden):
     return _rotate_mirror_operand(attention, positions, q.contiguous())
 
 
-def write_mirror_kv(attention, positions, raw_kv):
+def write_mirror_kv(attention, positions, raw_kv, draft_kv=None):
     k, v = raw_kv
     if attention.k_norm is not None:
         k = mmq_style_k_rms_norm(
@@ -226,7 +226,13 @@ def write_mirror_kv(attention, positions, raw_kv):
     k = _rotate_mirror_operand(
         attention, positions, k, backend.forward_metadata.segment_tile_starts
     )
-    backend.write_welm_prefill_kv(attention.attn, k, v)
+    if draft_kv is None:
+        backend.write_welm_prefill_kv(attention.attn, k, v)
+    else:
+        # NextN uses its own cache with the target's physical SWA slots.
+        backend._write_flash_kv(
+            draft_kv, attention.attn, k, v, skip_negative_slots=True
+        )
 
 
 def _sharded_tail_indices(rows, tails, dummy):
@@ -297,6 +303,16 @@ def prepare_prefill_tail(
     return hidden, residual, tails, q
 
 
+def _store_mirror_kv(attention, positions, mirror_kv, raw_kv):
+    # NextN has no in-model consumer. Finish its write before the Prompt
+    # graph can exit at prepare_prefill_tail, even on the unfused path.
+    if attention.mtp_cache is None:
+        mirror_kv[attention.layer_id] = raw_kv
+    elif raw_kv is not None:
+        draft, cache = attention.mtp_cache
+        write_mirror_kv(draft, positions, raw_kv, cache)
+
+
 def _forward_fallback_npu(
     attention: "WelmAttention",
     positions: torch.Tensor,
@@ -318,7 +334,7 @@ def _forward_fallback_npu(
         q, k, v, raw_k, raw_v = packed.split(
             [attention.q_size] + [attention.kv_size] * 4, -1
         )
-        mirror_kv[attention.layer_id] = (raw_k, raw_v)
+        _store_mirror_kv(attention, positions, mirror_kv, (raw_k, raw_v))
 
     if attention.q_norm is not None:
         q = attention.q_norm(
@@ -414,7 +430,7 @@ def _forward_static_decode_npu(
         float(attention.k_norm.eps),
     )
     if has_mirror:
-        mirror_kv[attention.layer_id] = (raw_k, raw_v)
+        _store_mirror_kv(attention, positions, mirror_kv, (raw_k, raw_v))
     return q, k, v, True
 
 
@@ -503,11 +519,19 @@ def _forward_mirror_decode_npu(
 
 
 def _mirror_write_target(source, batch, rows):
-    if not batch.welm_row_metadata.can_trim or source.mirror_kv_target is None:
+    if source.mirror_kv_target is None:
         return None
-    # Full and SWA consumers can have different slots and cache capacities.
-    layer, norm = source.mirror_kv_target
-    buffers = get_attn_backend().get_fused_kv_write_buffers(layer, batch)
+    layer, norm, draft_kv = source.mirror_kv_target
+    # Ordinary consumers need raw K/V outside trimmed prefill. NextN always
+    # reads its own cache, including for the full verification window.
+    if draft_kv is None and (
+        not batch.forward_mode.is_extend_without_speculative()
+        or not batch.welm_row_metadata.can_trim
+    ):
+        return None
+    buffers = get_attn_backend().get_fused_kv_write_buffers(
+        layer, batch, kv_layer=draft_kv
+    )
     if buffers is None:
         return None
     k, v, slots = buffers
@@ -539,12 +563,9 @@ def _run_fused_qkv(attention, positions, hidden, batch, mirror_kv, buffers, plan
         weight = attention.qkv_proj_weight if has_mirror else attention.qkv_proj.weight
         weights = (weight.data,)
 
-    # TP4 decode shares the dynamic program but still consumes raw K/V.
-    target = None
+    target = _mirror_write_target(attention, batch, num_tokens) if has_mirror else None
     positions_contiguous = False
     if batch.forward_mode in (ForwardMode.EXTEND, ForwardMode.MIXED):
-        if has_mirror:
-            target = _mirror_write_target(attention, batch, num_tokens)
         if plan is None or plan.rows == get_attn_backend().forward_metadata.real_tokens:
             positions_contiguous = _contiguous_positions(attention, batch, num_tokens)
     cos_sin_cache = attention.rotary_emb.cos_sin_cache
@@ -626,7 +647,8 @@ def _run_fused_qkv(attention, positions, hidden, batch, mirror_kv, buffers, plan
             )
     if has_mirror:
         # None marks a completed cache write for this pair only.
-        mirror_kv[attention.layer_id] = (mirror_k, mirror_v) if target is None else None
+        raw_kv = (mirror_k, mirror_v) if target is None else None
+        _store_mirror_kv(attention, positions, mirror_kv, raw_kv)
     return (q, k, v, True), gate_input
 
 
@@ -698,7 +720,8 @@ def _forward_mirror_npu(
     mirror_input = mirror_kv.pop(attention.mirror_source)
     if (
         hidden_states.shape[0] == 0
-        or not forward_batch.forward_mode.is_decode()
+        or forward_batch.forward_mode
+        not in (ForwardMode.DECODE, ForwardMode.TARGET_VERIFY)
         or attention.is_mx
         or not _fused_qkv_supported(attention, hidden_states)
         or not _static_decode_supported(attention)
@@ -809,7 +832,9 @@ def forward_gqa_prepare_npu(
         return _forward_mirror_npu(
             attention, positions, hidden_states, forward_batch, mirror_kv, tail
         )
-    if forward_batch.forward_mode.is_decode():
+    # A top-1 verification chain supplies one position and one physical
+    # write slot per row, just like a flattened decode batch.
+    if forward_batch.forward_mode in (ForwardMode.DECODE, ForwardMode.TARGET_VERIFY):
         return _forward_decode_npu(
             attention, positions, hidden_states, forward_batch, mirror_kv, tail
         )

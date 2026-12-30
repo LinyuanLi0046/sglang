@@ -21,6 +21,9 @@ from sglang.srt.model_executor.runner.shape_key import ShapeKey
 from sglang.srt.model_executor.runner_backend_utils.hicache_graph_events import (
     wait_for_layer_loads,
 )
+from sglang.srt.model_executor.runner_utils.shared_read_event import (
+    record_shared_read_done,
+)
 from sglang.srt.runtime_context import get_schedule
 from sglang.srt.speculative.spec_info import SpecInputType
 
@@ -405,8 +408,6 @@ class WelmPrefillGraphAdapter:
             fb, md, length_storage=self.storage
         )
         self.attn._prepare_flash_attn_graph_schedules(md, self.geometries[True])
-        if self.read_done:
-            return fb, SharedReadEnds.PRE_REPLAY
         return fb, SharedReadEnds.UNKNOWN
 
     def prepare_replay(self, batch, static_batch) -> SharedReadEnds:
@@ -485,6 +486,9 @@ class WelmPrefillGraphAdapter:
     def replay(self, batch, static_batch):
         b = self._real_bs(batch)
         backend = self.runner.backend
+        if self.nextn and self.read_done:
+            # Only the final NextN snapshot covers all EAGLE shared reads.
+            record_shared_read_done(self.runner.model_runner, self.runner.device_module)
         for key in self._keys(static_batch.input_ids.numel(), batch):
             hidden = backend.replay(key, static_batch)
         if self.nextn:

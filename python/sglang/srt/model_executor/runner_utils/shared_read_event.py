@@ -25,10 +25,6 @@ def make_external_event(device_module) -> Optional[torch.cuda.Event]:
 def can_publish_shared_read_done(model_runner) -> bool:
     if not model_runner.spec_algorithm.supports_prefill_shared_read_done():
         return False
-    return kv_offload_allows_read_done(model_runner)
-
-
-def kv_offload_allows_read_done(model_runner) -> bool:
     # Host and storage offload copy a stashed chunk's KV ordered only behind the
     # schedule stream, so they need the whole-forward barrier unless every such
     # copy waits for the forward stream itself.
@@ -52,10 +48,7 @@ def maybe_publish_prefill_shared_read_done(
     """Publish prefill read-done at the resolved pre-replay boundary."""
     if shared_read_ends is not SharedReadEnds.PRE_REPLAY:
         return
-    # WeLM's final NextN graph owns the last snapshot, unlike its EAGLE target.
-    if not can_publish_shared_read_done(model_runner) and not getattr(
-        model_runner.attn_backend, "welm_nextn_read_enabled", False
-    ):
+    if not can_publish_shared_read_done(model_runner):
         return
     logger.info_once(
         "Prefill shared-read-done fastpath active (%s)",

@@ -461,12 +461,8 @@ def prepare_welm_row_metadata(
         or [forward_batch._forward_num_tokens()]
     )
     mirror_num_requests = forward_batch.welm_mirror_num_requests
-    widths = forward_batch.welm_draft_widths
-    if widths is not None:
-        # Select one row per verify window after attention-TP alignment.
-        normal_rows = [n // w for n, w in zip(normal_rows, widths, strict=True)]
-    elif getattr(forward_batch.spec_info, "select_index", None) is not None:
-        # Homogeneous NextN extend selects the same way on all replicas.
+    if getattr(forward_batch.spec_info, "select_index", None) is not None:
+        # NextN selects one row per verify window after attention-TP alignment.
         width = forward_batch.spec_info.num_tokens_per_req
         normal_rows = [n // width for n in normal_rows]
     if mirror_num_requests is None and get_parallel().attn_dp_size == 1:
@@ -889,7 +885,6 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     global_num_tokens_padded_cpu: Optional[List[int]] = None
     # Scheduler trim decisions, kept separate from the final padded row geometry.
     welm_mirror_num_requests: Optional[List[int]] = None
-    welm_draft_widths: Optional[List[int]] = None
     welm_dp_prefill_tokens: int = 0
     welm_row_metadata: Optional[WelmLayerRowMetadata] = None
     # Each DP rank's rows from a late-layer row switch on; None on steps that skip
@@ -1074,17 +1069,6 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
         else:
             global_num_tokens = global_num_tokens_source
             global_num_tokens_for_logprob = global_num_tokens_for_logprob_source
-
-        if (
-            self.dp_spec_prefill_coordination_applied
-            and is_draft_worker
-            and self.welm_mirror_num_requests is not None
-        ):
-            if self.spec_info.spec_input_type == SpecInputType.EAGLE_DRAFT_EXTEND:
-                self.welm_draft_widths = batch.welm_draft_widths
-            else:
-                # Prompt replicas are idle during Draft.
-                self.welm_mirror_num_requests = None
 
         self.original_global_num_tokens_cpu = global_num_tokens_source
         self.global_num_tokens_cpu = global_num_tokens

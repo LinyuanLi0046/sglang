@@ -77,6 +77,7 @@ from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import (
     get_flags,
+    get_memory,
     get_parallel,
     get_schedule,
     get_spec,
@@ -410,9 +411,6 @@ class AscendAttnBackend(AttentionBackend):
             )
             from sglang.srt.layers.radix_attention import RadixAttention
             from sglang.srt.managers.utils import is_war_barrier_enabled
-            from sglang.srt.model_executor.runner_utils.shared_read_event import (
-                kv_offload_allows_read_done,
-            )
 
             self.use_flash_attn = True
             early_read_done = (
@@ -423,11 +421,14 @@ class AscendAttnBackend(AttentionBackend):
             self.welm_shared_read_enabled = (
                 early_read_done and model_runner.spec_algorithm.is_none()
             )
+            memory = get_memory()
             self.welm_nextn_read_enabled = (
                 early_read_done
                 and self.is_draft_worker
                 and model_runner.spec_algorithm.is_eagle()
-                and kv_offload_allows_read_done(model_runner)
+                and not memory.enable_lmcache
+                and not memory.enable_hierarchical_cache
+                and memory.hicache_storage_backend is None
             )
             self.supports_prefill_cuda_graph_max_context_size = True
             # Native Flash reads the device lengths on every graph replay.

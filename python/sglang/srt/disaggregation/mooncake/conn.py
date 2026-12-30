@@ -428,24 +428,6 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         ):
             return None
 
-        # A bundled NextN either adds a Full K/V pair or shares the target
-        # window's page indices. Only the latter registers a static sub-pool.
-        kv = self.kv_args
-        algo = get_spec().speculative_algorithm
-        if algo == "EAGLE" and not kv.num_draft_entries:
-            from sglang.srt.mem_cache.base_swa_memory_pool import BaseSWAKVPool
-
-            if (
-                set(kv.state_types) != {StateType.SWA}
-                or set(kv.state_sub_pools) != {BaseSWAKVPool.WINDOW_SUB_POOL}
-            ):
-                return None
-        elif kv.state_types != [StateType.SWA] or (algo, kv.num_draft_entries) not in (
-            (None, 0),
-            ("EAGLE", 2),
-        ):
-            return None
-
         model = process_model_config()
         if "WeLMV4MoeForCausalLM" not in (model.hf_config.architectures or ()):
             return None

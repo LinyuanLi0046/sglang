@@ -1417,7 +1417,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             ret.extend_logprob_start_lens_cpu = extend_logprob_start_lens
 
         if model_runner.ngram_embedding_manager.enabled:
-            ret._init_ngram_embedding_info(batch, device)
+            ret._init_ngram_embedding_info(batch, model_runner)
             if _is_npu and ret.forward_mode.is_target_verify():
                 # Stage verify tokens before NPU ngram lookup reads the token table.
                 model_runner.ngram_embedding_manager.prepare_for_verify(ret)
@@ -1685,8 +1685,18 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             or self.contains_image_inputs()
         )
 
-    def _init_ngram_embedding_info(self, batch: ScheduleBatch, device: torch.device):
-        if self.forward_mode.is_decode():
+    def _init_ngram_embedding_info(
+        self, batch: ScheduleBatch, model_runner: ModelRunner
+    ):
+        # WeLM uses seq_lens directly. A DP peer's prefill can still turn a
+        # local decode into a one-token extend that needs both fields.
+        if (
+            model_runner.ngram_embedding_manager.use_welm_token_table_kernels
+            and not self.is_extend_in_batch
+            and (self.forward_mode.is_decode() or self.forward_mode.is_target_verify())
+        ):
+            column_starts = req_lens = None
+        elif self.forward_mode.is_decode():
             column_starts, req_lens = self.seq_lens - 1, 1
         elif _is_npu and self.forward_mode.is_target_verify():
             # Verify seq_lens excludes the window of draft_token_num input tokens.
@@ -1697,7 +1707,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
         self.ngram_embedding_info = NgramEmbeddingInfo.create(
             batch.ne_token_table,
             self.batch_size,
-            device,
+            model_runner.device,
             column_starts=column_starts,
             req_lens=req_lens,
             skip_token_table_update=batch.ne_skip_token_table_update,

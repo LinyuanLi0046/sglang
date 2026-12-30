@@ -119,6 +119,7 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
     the parent's capture() / backend contract is satisfied.
     """
 
+    is_welm_nextn = False
     _welm_history: Optional[NgramEmbeddingInfo] = None
 
     def __init__(
@@ -178,7 +179,8 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
         self.captured_req_width = resolve_num_tokens_per_req(phase="draft_decode")
         self.max_bs = max(self.capture_bs)
         self.max_num_token = self.max_bs * self.captured_req_width
-        if getattr(eagle_worker, "is_welm_nextn", False):
+        self.is_welm_nextn = getattr(eagle_worker, "is_welm_nextn", False)
+        if self.is_welm_nextn:
             ngram = model_runner.ngram_embedding_manager
             self._welm_history = ngram.create_welm_draft_history(self.max_bs)
 
@@ -571,9 +573,7 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
                 spec_info.capture_hidden_mode if spec_info else CaptureHiddenMode.NULL
             ),
         )
-        if self.require_mlp_tp_gather and getattr(
-            self.eagle_worker, "is_welm_nextn", False
-        ):
+        if self.require_mlp_tp_gather and self.is_welm_nextn:
             # WeLM needs each DP slice, but the graph already padded the inputs.
             forward_batch.global_num_tokens_padded_cpu = global_num_tokens_cpu
         if self._welm_history is not None:
@@ -694,7 +694,8 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
 
         if bs != raw_bs:
             buffers.seq_lens.fill_(self.seq_len_fill_value)
-            buffers.out_cache_loc.zero_()
+            if not self.is_welm_nextn:
+                buffers.out_cache_loc.zero_()
             buffers.positions.zero_()
             if buffers.rids_int is not None:
                 buffers.rids_int.zero_()
@@ -740,16 +741,20 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
         # is handled further down since it lives on host.
         copy_dsts = [
             buffers.seq_lens[:raw_bs],
-            buffers.out_cache_loc[: raw_num_token * self.speculative_num_steps],
             buffers.positions[:raw_num_token],
             buffers.req_pool_indices[:raw_bs],
         ]
         copy_srcs = [
             forward_batch.seq_lens,
-            forward_batch.out_cache_loc,
             forward_batch.positions,
             forward_batch.req_pool_indices,
         ]
+        # NextN reads a frozen prefix. Only verify needs the planned KV write slots.
+        if not self.is_welm_nextn:
+            copy_dsts.append(
+                buffers.out_cache_loc[: raw_num_token * self.speculative_num_steps]
+            )
+            copy_srcs.append(forward_batch.out_cache_loc)
         if self._welm_history is not None:
             copy_dsts.append(buffers.input_ids[:raw_bs])
             copy_srcs.append(forward_batch.spec_info.bonus_tokens)

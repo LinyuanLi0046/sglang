@@ -627,6 +627,14 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             num_dp_ranks=self.num_dp_ranks,
             source=self.buffers,
         )
+        if (
+            self.use_ngram_embedding
+            and model_runner.ngram_embedding_manager.use_welm_token_table_kernels
+        ):
+            # WeLM decode and verify derive OE columns from the graph's seq_lens.
+            for attr in ("column_starts", "req_lens"):
+                slot = self.buffer_registry.get_slot(f"ngram_embedding_info.{attr}")
+                slot.copy_from_fb = False
         if self.dllm_input_preparation is not None:
             width = self.buffers.input_embeds.shape[-1]
             self.buffer_registry.register_slot(

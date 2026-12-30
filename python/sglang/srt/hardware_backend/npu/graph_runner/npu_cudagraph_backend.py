@@ -42,6 +42,7 @@ from sglang.srt.model_executor.runner_utils.shared_read_event import (
     record_shared_read_done,
 )
 from sglang.srt.runtime_context import get_parallel
+from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.utils import empty_context, get_bool_env_var, get_compiler_backend
 from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 
@@ -226,15 +227,25 @@ class NPUCudaGraphBackend(BaseGraphBackend):
         runner = self._decode_runner
         if runner is None or forward_batch.needs_forward_metadata_init():
             return False
-        if not runner.model_runner.spec_algorithm.is_dflash():
+        model_runner = runner.model_runner
+        if not model_runner.spec_algorithm.is_dflash():
             # Preserve the NPU pre-planned path without refreshing metadata
             # or running the common load_batch preparation.
-            runner.buffers.input_ids[: runner.raw_num_token].copy_(
-                forward_batch.input_ids
-            )
-            runner.buffers.positions[: runner.raw_num_token].copy_(
-                forward_batch.positions
-            )
+            if (
+                runner._restage_skip
+                and model_runner.spec_algorithm is SpeculativeAlgorithm.EAGLE
+                and forward_batch.forward_mode.is_target_verify()
+                and "WeLMV4MoeForCausalLM"
+                in (model_runner.model_config.hf_config.architectures or ())
+            ):
+                runner._copy_replay_inputs(forward_batch)
+            else:
+                runner.buffers.input_ids[: runner.raw_num_token].copy_(
+                    forward_batch.input_ids
+                )
+                runner.buffers.positions[: runner.raw_num_token].copy_(
+                    forward_batch.positions
+                )
             if (
                 envs.SGLANG_ENABLE_OVERLAP_PLAN_STREAM.get()
                 and forward_batch.mrope_positions is not None

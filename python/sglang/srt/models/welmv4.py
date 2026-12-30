@@ -1365,13 +1365,15 @@ class WelmModel(nn.Module):
         if forward_batch._original_batch_size is not None:
             requests = min(requests, forward_batch._original_batch_size)
         width = 1
+        column_shift = int(self.is_nextn_model)
         if mode.is_target_verify():
             width = forward_batch.spec_info.draft_token_num
             columns = forward_batch.seq_lens
         elif mode.is_decode():
-            columns = (
-                forward_batch.seq_lens if self.is_nextn_model else info.column_starts
-            )
+            columns = forward_batch.seq_lens
+            # Target lengths include the current token. NextN keeps its +1 shift.
+            if not self.is_nextn_model:
+                column_shift = -1
         if columns is not None:
             n = requests * width
         out = hidden.new_empty((n, 2048))
@@ -1387,7 +1389,7 @@ class WelmModel(nn.Module):
                 vocab_size=self.config.vocab_size,
                 oe_vocab_sizes=self.oe_vocab_sizes,
                 width=width,
-                column_shift=int(self.is_nextn_model),
+                column_shift=column_shift,
                 predecessors=info.draft_predecessors,
             )
         else:

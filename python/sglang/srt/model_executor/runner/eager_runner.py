@@ -17,7 +17,6 @@ from __future__ import annotations
 
 import logging
 from dataclasses import replace
-from functools import partial
 from typing import TYPE_CHECKING, Any, Tuple, Union
 
 import torch
@@ -61,7 +60,6 @@ from sglang.srt.runtime_context import (
     max_prefill_buffer_tokens,
     max_speculative_num_draft_tokens,
 )
-from sglang.srt.speculative.spec_info import SpecInputType
 from sglang.srt.utils import is_mlu, is_npu
 from sglang.srt.utils.common import ceil_align
 from sglang.srt.utils.device_timer import device_timer_ctx
@@ -80,11 +78,6 @@ class EagerRunner(BaseRunner):
         sa = mr.server_args
         self._welm_shared_read_enabled = getattr(
             mr.attn_backend, "welm_shared_read_enabled", False
-        )
-        self._welm_nextn_read_done = (
-            partial(record_shared_read_done, mr, self.device_module)
-            if getattr(mr.attn_backend, "welm_nextn_read_enabled", False)
-            else None
         )
         # Built first so the cg runners coalesce onto its buffers via the shared
         # input pool; size to the largest tokens/req across modes the worker hits.
@@ -350,18 +343,6 @@ class EagerRunner(BaseRunner):
             and can_publish_shared_read_done(model_runner)
         ):
             record_shared_read_done(model_runner, self.device_module)
-        elif (
-            self._welm_nextn_read_done is not None
-            and forward_batch.spec_info is not None
-            and forward_batch.spec_info.spec_input_type
-            == SpecInputType.EAGLE_DRAFT_EXTEND
-            and (
-                forward_batch.forward_mode.is_draft_extend_v2()
-                or envs.SGLANG_ENABLE_PREFILL_WAR_READ_DONE.get()
-            )
-        ):
-            # Eager NextN still reads OE history in its embedding.
-            forward_batch.welm_read_done = self._welm_nextn_read_done
 
         category = (
             "target_verify"

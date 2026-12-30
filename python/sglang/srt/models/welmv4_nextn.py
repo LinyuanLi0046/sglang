@@ -115,8 +115,6 @@ class WelmNextNModel(WelmModel):
         # L+accepted-1 after verify. Reuse the selected RoPE positions.
         columns = positions if select is not None or tail is not None else None
         hidden = self.embed(ids, batch, input_embeds, columns=columns)
-        if (read_done := getattr(batch, "welm_read_done", None)) is not None:
-            read_done()
         if hidden.shape[0]:
             hidden = self.eh_proj(
                 torch.cat((self.enorm(hidden), self.hnorm(previous)), dim=-1)

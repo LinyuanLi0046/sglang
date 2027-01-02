@@ -540,20 +540,6 @@ def validate_ascend_ops_config(view: Any) -> dict:
             raise ValueError(
                 "allreduce decode requires a single physical copy of each expert."
             )
-        if view.speculative_algorithm is not None and (
-            view.speculative_algorithm not in ("EAGLE", "NEXTN", "EAGLE3")
-            or view.enable_multi_layer_eagle
-        ):
-            raise ValueError("allreduce decode supports single-layer EAGLE drafts.")
-        if (
-            view.speculative_algorithm is not None
-            and view.attn_dp_size > 1
-            and envs.SGLANG_ENABLE_DP_SPEC_PREFILL_COORDINATION.get()
-        ):
-            raise ValueError(
-                "allreduce decode with DP attention requires "
-                "SGLANG_ENABLE_DP_SPEC_PREFILL_COORDINATION=0."
-            )
     logger.info(
         "ascend_ops MoE backend enabled for main=%s, draft=%s with "
         "prefill=%s, decode=%s, low_latency comm_alg dispatch=%r combine=%r.",

@@ -21,6 +21,9 @@ from sglang.srt.model_executor.forward_context import (
     get_forward_context,
     has_forward_context,
 )
+from sglang.srt.model_executor.runner_utils.prefill_graph import (
+    is_in_prefill_graph_scope,
+)
 from sglang.srt.runtime_context import (
     get_context,
     get_exec,
@@ -164,7 +167,8 @@ class AscendOpsConfig:
     - ``prefill``: ``allgather`` (TP AllGather -> local compute -> TP ReduceScatter)
       or ``alltoallv`` (TP AllToAllv -> compute -> TP AllToAllv).
     - ``decode``: ``low_latency`` (EP MC2 dispatch_v2 -> gmm -> activation ->
-      gmm -> combine_v2).
+      gmm -> combine_v2) or ``allreduce`` (replicated input, local experts,
+      TP AllReduce).
     - Either phase can select ``fused_op`` (MegaMoE dispatch, FFN and combine).
     - ``ll_dispatch_alg`` / ``ll_combine_alg``: the ``comm_alg`` handed to the
       MC2 dispatch/combine ops of the ``low_latency`` path. The defaults are the
@@ -173,7 +177,7 @@ class AscendOpsConfig:
     """
 
     PREFILL_CHOICES = ("allgather", "alltoallv", "fused_op")
-    DECODE_CHOICES = ("low_latency", "fused_op")
+    DECODE_CHOICES = ("low_latency", "allreduce", "fused_op")
 
     prefill: str = "alltoallv"
     decode: str = "low_latency"
@@ -1021,6 +1025,25 @@ def get_moe_ascend_ops_config() -> AscendOpsConfig:
     if moe.moe_ascend_ops_config is None:
         moe.moe_ascend_ops_config = AscendOpsConfig()
     return moe.moe_ascend_ops_config
+
+
+def moe_replicates_decode_rows() -> bool:
+    """Whether each rank routes the entire decode batch for its local experts."""
+    return (
+        get_moe_a2a_backend().is_ascend_ops()
+        and get_moe_ascend_ops_config().decode == "allreduce"
+    )
+
+
+def moe_is_prefill() -> bool:
+    # Prefill graph capture clears is_extend_in_batch. The boundary and
+    # dispatcher must still select the same prefill layout and transport.
+    return get_forward().is_extend_in_batch or is_in_prefill_graph_scope()
+
+
+def is_replicated_moe_decode() -> bool:
+    """Whether the active forward routes the same rows on every expert rank."""
+    return moe_replicates_decode_rows() and not moe_is_prefill()
 
 
 def is_tbo_enabled() -> bool:

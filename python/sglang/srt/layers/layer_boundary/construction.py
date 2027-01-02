@@ -51,6 +51,7 @@ from sglang.srt.layers.layer_boundary.prepare import (
 )
 from sglang.srt.layers.layer_boundary.residual import takes_pending_update
 from sglang.srt.layers.layer_boundary.stage import StageBoundary
+from sglang.srt.layers.moe.utils import moe_is_prefill, moe_replicates_decode_rows
 from sglang.srt.runtime_context import (
     get_forward,
     get_lora,
@@ -113,6 +114,8 @@ class StagePlan:
     Runtime residual state belongs to the ForwardBatch's ResidualStream.
     """
 
+    _replicate_decode_rows = False
+
     def __init__(
         self,
         kind,
@@ -134,10 +137,13 @@ class StagePlan:
     ):
         self.norm = norm
         self.edges = dict(variants)
-        # The attention TP size an unpadded batch's rows are checked against,
-        # when such a batch may arrive (see BatchVariant.UNPADDED).
+        # Replicated decode reuses the full-row path even for divisible batches.
+        has_full_rows = BatchVariant.UNPADDED in self.edges
+        self._replicate_decode_rows = has_full_rows and moe_replicates_decode_rows()
         self._unpadded_attn_tp_size = (
-            get_parallel().attn_tp_size if BatchVariant.UNPADDED in self.edges else None
+            get_parallel().attn_tp_size
+            if has_full_rows and not self._replicate_decode_rows
+            else None
         )
         self.enters_stack = enters_stack
         self.terminal = terminal
@@ -224,6 +230,8 @@ class StagePlan:
             return BatchVariant.INPUT_SCATTERED
         if _batch_shards_over_cp(forward_batch):
             return BatchVariant.CONTEXT_PARALLEL
+        if self._replicate_decode_rows and not moe_is_prefill():
+            return BatchVariant.UNPADDED
         if self._unpadded_attn_tp_size is not None and _rows_indivisible_over_attn_tp(
             forward_batch, self._unpadded_attn_tp_size
         ):

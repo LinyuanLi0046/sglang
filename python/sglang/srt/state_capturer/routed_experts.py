@@ -8,13 +8,14 @@ import torch.nn.functional as F
 from sglang.srt.configs.model_config import ModelConfig
 from sglang.srt.layers.dp_attention import (
     attn_tp_all_gather_into_tensor,
+    dp_local_rows,
     dp_slot_in,
     get_dp_global_num_tokens,
     get_dp_local_slice_cpu,
     is_dp_attention_enabled,
 )
 from sglang.srt.layers.moe import get_moe_a2a_backend
-from sglang.srt.layers.moe.utils import current_shared_experts
+from sglang.srt.layers.moe.utils import current_shared_experts, is_replicated_moe_decode
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_context import (
     get_forward_context,
@@ -172,7 +173,10 @@ class RoutedExpertsCapturer(BaseTopkCapturer):
                     f"{device_width - self.num_shared_columns}"
                 )
             topk_indices = F.pad(topk_indices, (0, self.num_shared_columns), value=-1)
-        if _is_scattered_a2a_backend():
+        if is_replicated_moe_decode():
+            if is_dp_attention_enabled():
+                topk_indices = dp_local_rows(topk_indices)
+        elif _is_scattered_a2a_backend():
             local_topk = topk_indices
             topk_indices = self.gather_buffer[
                 : local_topk.size(0) * get_parallel().attn_tp_size

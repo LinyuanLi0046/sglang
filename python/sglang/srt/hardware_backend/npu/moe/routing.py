@@ -91,7 +91,7 @@ class RoutedTokens:
 
     hidden_states: torch.Tensor  # expert-ordered (optionally quantized) rows
     expanded_row_idx: torch.Tensor  # expert-ordered destination for each source route
-    expert_tokens: torch.Tensor  # per-expert token counts, int64
+    expert_tokens: torch.Tensor  # int64 counts [E] or (expert ID, count) pairs [E, 2]
     scale: Optional[torch.Tensor]  # per-token / block scale, None for bf16
 
 
@@ -103,6 +103,8 @@ def npu_moe_init_routing(
     scale: Optional[torch.Tensor] = None,
     active_num: Optional[int] = None,
     active_expert_range: Optional[list[int]] = None,
+    *,
+    expert_tokens_num_type: int = 1,
 ) -> RoutedTokens:
     """Permute tokens into expert order with ``npu_moe_init_routing_v2``.
 
@@ -120,7 +122,7 @@ def npu_moe_init_routing(
     """
     op_kwargs = {
         "expert_num": num_experts,
-        "expert_tokens_num_type": 1,
+        "expert_tokens_num_type": expert_tokens_num_type,
         "expert_tokens_num_flag": True,
         "row_idx_type": 0,
         "active_expert_range": active_expert_range or [0, num_experts],

@@ -7,8 +7,7 @@ lives in the MoE runner's ``standard -> ascend`` permute hooks instead of in a
 dedicated dispatcher, calling the shared routing entry points in
 ``hardware_backend.npu.moe.routing``.
 
-This module owns the pieces of state those hooks need, written by the
-quantization method once the weights are loaded:
+These hooks use the runner's group list format and two post-load settings:
 
 - the dtype the routing op must hand to the grouped matmul
   (``bf16`` / ``int8`` / ``mxfp8``), see :func:`set_dispatch_dtype`;
@@ -16,8 +15,7 @@ quantization method once the weights are loaded:
   :func:`set_finalize_all_gather` (GGUF keeps full, non-intermediate-sharded
   expert weights, so the hidden dim must be gathered).
 
-The resolved ``(quant_mode, all-gather)`` tuple is cached on the layer so a
-steady-state forward pays no resolution cost.
+The resolved routing tuple is cached per layer.
 """
 
 from __future__ import annotations
@@ -33,6 +31,7 @@ from sglang.srt.layers.moe.utils import DispatcherOutputDtype
 _DISPATCH_DTYPE_ATTR = "moe_dispatch_dtype"
 _FINALIZE_ALL_GATHER_ATTR = "moe_dispatch_finalize_all_gather"
 _ROUTING_CACHE_ATTR = "_ascend_routing_cache"
+_GROUP_LIST_TYPE_ATTR = "_ascend_group_list_type"
 
 # Quant modes the no-A2A routing can produce (see
 # ``hardware_backend.npu.moe.routing``); anything else is a programming error
@@ -49,6 +48,11 @@ _QUANT_MODE = {
 GROUP_LIST_TYPE = 1
 
 _SUPPORTED_DTYPES = tuple(_QUANT_MODE)
+
+
+def set_group_list_type(layer, group_list_type: int) -> None:
+    setattr(layer, _GROUP_LIST_TYPE_ATTR, group_list_type)
+    setattr(layer, _ROUTING_CACHE_ATTR, None)
 
 
 def set_dispatch_dtype(layer, dtype) -> None:
@@ -98,6 +102,7 @@ def get_routing(layer) -> Tuple[int, bool, int]:
     if cache is not None and cache[0] == (dtype, all_gather):
         return cache[1], cache[2], cache[3]
 
-    resolved = (quant_mode_of(dtype), all_gather, GROUP_LIST_TYPE)
+    group_list_type = getattr(layer, _GROUP_LIST_TYPE_ATTR, GROUP_LIST_TYPE)
+    resolved = (quant_mode_of(dtype), all_gather, group_list_type)
     setattr(layer, _ROUTING_CACHE_ATTR, ((dtype, all_gather), *resolved))
     return resolved

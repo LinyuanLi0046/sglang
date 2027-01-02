@@ -1,7 +1,7 @@
 """Ascend Ops MoE communication dispatcher.
 
 Expert regrouping is handled by the Ascend runner hooks. This module owns the
-AllGather, AllToAllV and MC2 communication paths and selects the fused MegaMoE path.
+AllGather, AllReduce, AllToAllV and MC2 paths and selects the fused MegaMoE path.
 """
 
 from __future__ import annotations
@@ -26,7 +26,6 @@ from sglang.srt.layers.cp.utils import is_cp_active
 from sglang.srt.layers.dp_attention import (
     ascend_allgather_row_sizes_for_batch,
     get_dp_global_num_tokens,
-    get_is_extend_in_batch,
     is_dp_attention_enabled,
 )
 from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
@@ -38,11 +37,16 @@ from sglang.srt.layers.moe.token_dispatcher.base import (
     DispatchOutputFormat,
 )
 from sglang.srt.layers.moe.topk import TopKOutput
-from sglang.srt.layers.moe.utils import AscendOpsConfig, DispatcherOutputDtype
+from sglang.srt.layers.moe.utils import (
+    AscendOpsConfig,
+    DispatcherOutputDtype,
+    moe_is_prefill,
+)
 from sglang.srt.model_executor.runner_utils.prefill_graph import (
     is_in_prefill_graph_scope,
 )
 from sglang.srt.runtime_context import (
+    get_exec,
     get_forward,
     get_parallel,
     get_schedule,
@@ -130,6 +134,7 @@ class _AllGatherState:
     input_dtype: torch.dtype
     topk_weights: Optional[torch.Tensor] = None
     expanded_row_idx: Optional[torch.Tensor] = None
+    allreduce: bool = False
 
 
 @dataclass
@@ -196,14 +201,58 @@ class AscendOpsDispatcher(BaseDispatcher):
             )
         if self.moe_ascend_ops_config.uses_fused_op:
             self._init_fused_op(moe_runner_config)
-        if self.moe_ascend_ops_config.prefill == "allgather":
+        allreduce = self.moe_ascend_ops_config.decode == "allreduce"
+        if allreduce and (
+            moe_runner_config.num_fused_shared_experts
+            or moe_runner_config.apply_router_weight_on_input
+            or moe_runner_config.no_combine
+            or moe_runner_config.layer.reduce_results
+        ):
+            raise ValueError(
+                "allreduce decode requires separate shared experts and combines "
+                "weighted expert outputs without a second layer reduction."
+            )
+        if allreduce or self.moe_ascend_ops_config.prefill == "allgather":
             if not (
                 parallel.tp_size == parallel.moe_ep_size
                 and self.num_local_experts * self.ep_size == self.num_experts
             ):
                 raise ValueError(
-                    "NPU AllGather requires TP=EP and contiguous expert "
+                    "NPU AllGather/AllReduce requires TP=EP and contiguous expert "
                     "placement (per-rank fused shared slots included)"
+                )
+
+        # Draft experts use their own trivial placement, not the target map.
+        if (
+            allreduce
+            and not moe_runner_config.layer.is_draft
+            and (
+                get_exec().moe.enable_eplb
+                or get_exec().moe.init_expert_location != "trivial"
+            )
+        ):
+            from sglang.srt.eplb.expert_location import (
+                get_global_expert_location_metadata,
+            )
+
+            # A permutation is safe. Replicas can send the same decode row to
+            # different physical copies on different ranks. Check the host map once.
+            placement = get_global_expert_location_metadata()
+            layer_id = moe_runner_config.layer_id
+            if (
+                placement is None
+                or not moe_runner_config.layer.uses_expert_location
+                or layer_id is None
+                or not 0 <= layer_id < placement.num_layers
+                or placement.num_logical_experts != self.num_experts
+                or not torch.equal(
+                    placement.physical_to_logical_map_cpu[layer_id].sort().values,
+                    torch.arange(self.num_experts, device="cpu"),
+                )
+            ):
+                raise ValueError(
+                    "allreduce decode requires a one-to-one expert placement "
+                    f"at layer {layer_id}."
                 )
 
     def _init_fused_op(self, config: MoeRunnerConfig) -> None:
@@ -277,9 +326,7 @@ class AscendOpsDispatcher(BaseDispatcher):
         self, hidden_states: torch.Tensor, topk_output: TopKOutput
     ) -> DispatchOutput:
         topk_weights, topk_ids, _ = topk_output
-        # Capture forces is_extend_in_batch False; the scope term keeps a
-        # prefill graph on the prefill path instead of the decode MC2 path.
-        is_prefill = get_is_extend_in_batch() or is_in_prefill_graph_scope()
+        is_prefill = moe_is_prefill()
         mode = (
             self.moe_ascend_ops_config.prefill
             if is_prefill
@@ -289,8 +336,22 @@ class AscendOpsDispatcher(BaseDispatcher):
             return self._dispatch_fused_op(
                 hidden_states, topk_weights, topk_ids, is_prefill
             )
+        if mode == "allreduce":
+            # The FFN boundary already supplies identical rows on every rank.
+            return AscendOpsDispatchOutput(
+                hidden_states=hidden_states,
+                hidden_states_scale=None,
+                topk_weights=topk_weights.float(),
+                topk_ids=topk_ids.to(torch.int32),
+                expert_tokens=None,
+                group_list_type=1,
+                exec_mode=mode,
+                forward_state=_AllGatherState(
+                    self.tp_group, [], hidden_states.dtype, allreduce=True
+                ),
+            )
         if is_prefill:
-            if self.moe_ascend_ops_config.prefill == "allgather":
+            if mode == "allgather":
                 return self._dispatch_allgather(
                     hidden_states, topk_weights, topk_ids, self.tp_group
                 )
@@ -308,6 +369,8 @@ class AscendOpsDispatcher(BaseDispatcher):
             )
         state = combine_input.forward_state
         if isinstance(state, _AllGatherState):
+            if state.allreduce:
+                return get_parallel().tp_group.all_reduce(combine_input.hidden_states)
             return self._combine_allgather(combine_input.hidden_states, state)
         if isinstance(state, _AllToAllVState):
             return self._combine_alltoallv(combine_input.hidden_states, state)

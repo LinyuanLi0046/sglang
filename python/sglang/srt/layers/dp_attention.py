@@ -439,6 +439,13 @@ def get_dp_global_num_tokens() -> List[int]:
     return _DpGatheredBufferWrapper.get_dp_global_num_tokens()
 
 
+def dp_local_rows(global_rows: torch.Tensor) -> torch.Tensor:
+    """This replica's padded slice in a gathered DP buffer, including graph buckets."""
+    sizes = get_dp_global_num_tokens()
+    slot = dp_slot_in(sizes)
+    return global_rows.narrow(0, sum(sizes[:slot]), sizes[slot])
+
+
 def ascend_allgather_row_sizes_for_batch(
     forward_batch,
     *,
@@ -1638,7 +1645,11 @@ def require_mlp_tp_gather(*, moe_a2a_backend=None):
     """
     Check if the input of MLP is obtained by all-gather rather than all-reduce. This only happens when each MLP TP group contains multiple attention DP groups.
     """
-    from sglang.srt.layers.moe.utils import MoeA2ABackend, get_moe_a2a_backend
+    from sglang.srt.layers.moe.utils import (
+        MoeA2ABackend,
+        get_moe_a2a_backend,
+        get_moe_ascend_ops_config,
+    )
 
     if moe_a2a_backend is None:
         moe_a2a_backend = get_moe_a2a_backend()
@@ -1691,6 +1702,10 @@ def require_mlp_tp_gather(*, moe_a2a_backend=None):
             or moe_a2a_backend.is_mscclpp()
             or moe_a2a_backend.is_flashinfer_megamoe()
             or (moe_a2a_backend.is_mori() and envs.SGLANG_MORI_RECV_BOUND.get())
+            or (
+                moe_a2a_backend.is_ascend_ops()
+                and get_moe_ascend_ops_config().decode == "allreduce"
+            )
             or aiter_megamoe_routes_by_dp_rows(moe_a2a_backend)
             or lm_head_vp_spans_replicas()
         ):

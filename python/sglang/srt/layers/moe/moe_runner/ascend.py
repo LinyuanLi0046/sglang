@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Optional
 
@@ -12,6 +13,7 @@ from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.npu.moe import standard_dispatch as ascend_dispatch
 from sglang.srt.hardware_backend.npu.moe.activation import (
     AllGatherActivationWrapper,
+    BaseActivation,
     NPUGeluAndMul,
     NPUSitu,
     NPUSituMXFP8Quant,
@@ -55,6 +57,54 @@ def _uses_split_swiglu_oai(config: MoeRunnerConfig) -> bool:
         and config.is_gated
         and not config.gate_up_interleaved
     )
+
+
+def _validate_bf16_activation(
+    config: MoeRunnerConfig, activation: BaseActivation, backend: MoeA2ABackend
+) -> None:
+    alpha = config.gemm1_alpha
+    beta = config.gemm1_beta
+    clamp = config.gemm1_clamp_limit
+    limit = config.swiglu_limit
+    plain_silu = config.activation == "silu" and alpha is None and beta is None
+
+    # Step clamps after SiLU. The grouped SwiGLU kernel ignores a lone clamp.
+    if isinstance(activation, (NPUSwiglu, NPUSwigluWithLimit)):
+        valid = plain_silu and clamp is None
+    elif isinstance(activation, NPUSwigluDeepEPKernel):
+        valid = (plain_silu and clamp is None) or _uses_split_swiglu_oai(config)
+    elif isinstance(activation, NPUSwigluStepAndMul):
+        valid = plain_silu
+    elif isinstance(activation, NPUSitu):
+        valid = beta is None
+    elif isinstance(activation, NPUSwigluOAI):
+        valid = (
+            config.gate_up_interleaved
+            and config.layer.with_bias
+            and alpha is not None
+            and beta in (None, 1.0)
+            and clamp is not None
+        )
+    elif isinstance(activation, NPUGeluAndMul):
+        valid = config.activation == "gelu" and all(
+            v is None for v in (alpha, beta, clamp)
+        )
+    else:
+        valid = False
+
+    if not (
+        config.is_gated
+        and valid
+        and all(v is None or math.isfinite(v) for v in (alpha, clamp, limit))
+    ):
+        raise ValueError(
+            f"Unsupported Ascend BF16 MoE activation at layer {config.layer_id}: "
+            f"backend={backend.value}, activation={config.activation}, "
+            f"gated={config.is_gated}, {alpha=}, {beta=}, gemm1_clamp_limit={clamp}, "
+            f"swiglu_limit={limit}, "
+            f"selected={type(activation).__name__}. Use a compatible gated activation "
+            "or disable sparse GMM grouping and decode AllReduce."
+        )
 
 
 def _uses_fused_gmm1(kernel, config: MoeRunnerConfig) -> bool:
@@ -138,7 +188,13 @@ if TYPE_CHECKING:
         StandardDispatchOutput,
     )
 
-from sglang.srt.layers.moe.utils import MoeRunnerBackend, get_moe_a2a_backend
+from sglang.srt.layers.moe.utils import (
+    MoeA2ABackend,
+    MoeRunnerBackend,
+    get_moe_a2a_backend,
+    get_moe_ascend_ops_config,
+    moe_replicates_decode_rows,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -151,7 +207,7 @@ class AscendRunnerInput(RunnerInput):
     hidden_states: torch.Tensor
     hidden_states_scale: Optional[torch.Tensor]  # None for unquant
     expert_tokens: Optional[torch.Tensor]
-    group_list_type: int  # 0 or 1 (passed to NPU ops)
+    group_list_type: int  # 0: cumulative rows, 1: counts, 2: (expert ID, count) pairs
     mega_moe: Optional[_MegaMoEState] = None
 
     @property
@@ -183,8 +239,35 @@ class AscendRunnerCore(MoeRunnerCore):
 
         super().__init__(config)
 
-        w13_kernel = config.layer.w13_kernel
-        kernel = config.layer.w2_kernel
+        layer = config.layer
+        w13_kernel = layer.w13_kernel
+        kernel = layer.w2_kernel
+        backend = get_moe_a2a_backend()
+        standard = backend == MoeA2ABackend.NONE
+        allreduce = moe_replicates_decode_rows()
+        use_sparse_group_list = (
+            envs.SGLANG_OPT_NPU_BF16_GMM_SPARSE_GROUP_LIST.get() and is_npu_arch35()
+        )
+        if use_sparse_group_list and backend.is_ascend_ops():
+            ops = get_moe_ascend_ops_config()
+            # MegaMoE bypasses both grouped matmuls and needs no pack operator.
+            use_sparse_group_list = not (ops.prefill == ops.decode == "fused_op")
+        if use_sparse_group_list or allreduce:
+            # GGUF also uses unquantized kernels but supplies dequantized buffers later.
+            bf16_eligible = (
+                (standard or backend.is_ascend_ops())
+                and isinstance(w13_kernel, NPUUnquantMoEMethod)
+                and isinstance(kernel, NPUUnquantMoEMethod)
+                and not config.use_tp_all_gather_activation
+                and layer.w13_weight.dtype == layer.w2_weight.dtype == torch.bfloat16
+            )
+            if allreduce and not bf16_eligible:
+                raise ValueError(
+                    "Ascend decode AllReduce requires unquantized BF16 "
+                    f"W13 and W2 weights at layer {config.layer_id}."
+                )
+            use_sparse_group_list = use_sparse_group_list and bf16_eligible
+
         self._fused_int8_swiglu_op = None
         swiglu_limit = config.swiglu_limit
         int8_methods = (NPUW4A8Int8MoEMethod, NPUW8A8Int8MoEMethod)
@@ -273,13 +356,23 @@ class AscendRunnerCore(MoeRunnerCore):
                 self.activation = AllGatherActivationWrapper(inner, dim=-1)
             else:
                 self.activation = inner
-        elif get_moe_a2a_backend().is_deepep() or get_moe_a2a_backend().is_ascend_ops():
+        elif backend.is_deepep() or backend.is_ascend_ops():
             # DeepEP / Ascend Ops path: the dispatcher hands over tokens grouped
             # by expert, so use a unified kernel that decides quantisation.
             is_quant_kernel = isinstance(
                 kernel, (NPUW4A8Int8MoEMethod, NPUW8A8Int8MoEMethod)
             )
-            if config.activation == "situ":
+            if (use_sparse_group_list or allreduce) and config.activation == "gelu":
+                self.activation = NPUGeluAndMul()
+            elif (
+                (use_sparse_group_list or allreduce)
+                and config.activation == "silu"
+                and config.gemm1_clamp_limit is not None
+                and config.gemm1_alpha is None
+            ):
+                # Step clamps after SiLU. Split OAI uses alpha and the grouped kernel.
+                self.activation = NPUSwigluStepAndMul(config.gemm1_clamp_limit)
+            elif config.activation == "situ":
                 from sgl_kernel_npu.operators import activation
 
                 beta = config.gemm1_alpha if config.gemm1_alpha is not None else 4.0
@@ -360,6 +453,31 @@ class AscendRunnerCore(MoeRunnerCore):
             else:
                 self.activation = inner
 
+        activation = self.activation
+        if isinstance(activation, AllGatherActivationWrapper):
+            activation = activation.inner
+        self._grouped_activation = isinstance(
+            activation,
+            (NPUSwigluDeepEPKernel, NPUSitu, NPUSituMXFP8Quant, NPUSwigluMxfp8Quant),
+        )
+        if use_sparse_group_list or allreduce:
+            _validate_bf16_activation(config, activation, backend)
+
+        # Only full-expert routing without a grouped activation can emit pairs directly.
+        direct = use_sparse_group_list and standard and not self._grouped_activation
+        if standard:
+            ascend_dispatch.set_group_list_type(layer, 2 if direct else 1)
+        self._pack_group_list = None
+        if use_sparse_group_list and not direct:
+            try:
+                from sgl_kernel_npu.operators.moe import pack_group_list
+            except ImportError as exc:
+                raise RuntimeError(
+                    "Install sgl-kernel-npu with moe.pack_group_list or set "
+                    "SGLANG_OPT_NPU_BF16_GMM_SPARSE_GROUP_LIST=0."
+                ) from exc
+            self._pack_group_list = pack_group_list
+
     def run(
         self,
         runner_input: AscendRunnerInput,
@@ -407,6 +525,11 @@ class AscendRunnerCore(MoeRunnerCore):
                 group_list_type=group_list_type,
             )
         else:
+            # Both GMMs share the packed pairs. Grouped activations need the counts.
+            if self._pack_group_list is not None:
+                expert_tokens = self._pack_group_list(expert_tokens)
+                group_list_type = 2
+
             # --- w13 (gate & up) projection ---
             hidden_states = w13_kernel.apply(
                 quant_info,
@@ -419,23 +542,11 @@ class AscendRunnerCore(MoeRunnerCore):
             )
 
             # --- Activation ---
-            # Grouped-row activations require dispatch metadata.
-            activation = self.activation
-            if isinstance(activation, AllGatherActivationWrapper):
-                activation = activation.inner
-            if isinstance(
-                activation,
-                (
-                    NPUSwigluDeepEPKernel,
-                    NPUSitu,
-                    NPUSituMXFP8Quant,
-                    NPUSwigluMxfp8Quant,
-                ),
-            ):
+            if self._grouped_activation:
                 hidden_states, pertoken_scale = self.activation._apply_activation(
                     hidden_states,
-                    group_list=expert_tokens,
-                    group_list_type=group_list_type,
+                    group_list=runner_input.expert_tokens,
+                    group_list_type=runner_input.group_list_type,
                 )
             else:
                 hidden_states, pertoken_scale = self.activation._apply_activation(
@@ -529,6 +640,7 @@ def pre_permute_standard_to_ascend(
         runner_config.num_experts,
         quant_mode=quant_mode,
         active_num=topk_ids.numel(),
+        expert_tokens_num_type=group_list_type,
     )
 
     running_state["ascend_routing"] = {
@@ -557,7 +669,7 @@ def pre_permute_ascend_ops_to_ascend(
     mode = dispatch_output.exec_mode
     if mode == "alltoallv":
         return _pre_permute_alltoallv(dispatch_output, runner_config, running_state)
-    if mode == "allgather":
+    if mode in ("allgather", "allreduce"):
         return _pre_permute_allgather(dispatch_output, runner_config, running_state)
     if mode == "fused_op":
         from sglang.srt.layers.moe.token_dispatcher.ascend_ops import _MegaMoEState

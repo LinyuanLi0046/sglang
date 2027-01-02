@@ -65,6 +65,7 @@ from sglang.srt.layers.moe.utils import (
     current_shared_experts,
     has_per_rank_fused_shared_slots,
     is_draft_moe_model,
+    is_replicated_moe_decode,
 )
 from sglang.srt.model_executor.forward_context import (
     get_forward_context,
@@ -2762,7 +2763,7 @@ def apply_routing_simulation(
     # Triton kernel — one launch instead of the ~5-7 small elementwise ops it
     # replaces, to minimize timing perturbation. Do NOT use in production.
     parallel = get_parallel()
-    if is_moe_input_scattered_across_dp_ranks():
+    if is_moe_input_scattered_across_dp_ranks() and not is_replicated_moe_decode():
         token_shard_rank = parallel.attn_dp_rank
         num_token_shards = parallel.attn_dp_size
         forward = get_forward()

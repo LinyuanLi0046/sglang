@@ -74,7 +74,10 @@ from sglang.srt.layers.logits_processor import (
     LogitsProcessor,
     LogitsProcessorOutput,
 )
-from sglang.srt.layers.moe.utils import is_moe_input_scattered_across_dp_ranks
+from sglang.srt.layers.moe.utils import (
+    is_moe_input_scattered_across_dp_ranks,
+    moe_replicates_decode_rows,
+)
 from sglang.srt.model_executor.cuda_graph_buffer_registry import (
     CudaGraphBufferRegistry,
     GraphSlot,
@@ -370,6 +373,11 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         self.require_mlp_sync = (
             get_parallel().attn_dp_enabled or self.require_gathered_buffer
         )
+        self._attn_tp_sharded_fn = (
+            (lambda _: False)
+            if moe_replicates_decode_rows()
+            else model_runner.attn_tp_sequence_sharded
+        )
         self.enable_two_batch_overlap = get_exec().overlap.enable_two_batch_overlap
         self.use_ngram_embedding = model_runner.ngram_embedding_manager.enabled
         self.enable_profile_cuda_graph = get_exec().graph.enable_profile_cuda_graph
@@ -653,7 +661,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             require_gathered_buffer=self.require_gathered_buffer,
             enable_prefill_cp=self.enable_prefill_cp,
             require_mlp_tp_gather=self.require_mlp_tp_gather,
-            attn_tp_sharded_fn=self.model_runner.attn_tp_sequence_sharded,
+            attn_tp_sharded_fn=self._attn_tp_sharded_fn,
             num_dp_ranks=self.num_dp_ranks,
             source=self.buffers,
         )
@@ -956,7 +964,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         so it aligns capture buckets exactly as the runner itself will."""
         return (
             require_mlp_tp_gather() and not cls._forward_is_dp_local(model_runner),
-            require_attn_tp_gather(),
+            require_attn_tp_gather() and not moe_replicates_decode_rows(),
         )
 
     @staticmethod
@@ -1273,7 +1281,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         )
 
         # Localize the count when this bucket is attn-TP sharded (SP on).
-        attn_tp_sharded = self.model_runner.attn_tp_sequence_sharded(num_tokens)
+        attn_tp_sharded = self._attn_tp_sharded_fn(num_tokens)
         if buffers.num_token_non_padded is not None:
             buffers.num_token_non_padded[...] = num_tokens
             if not self.enable_prefill_cp and attn_tp_sharded:

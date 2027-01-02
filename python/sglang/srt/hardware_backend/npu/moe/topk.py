@@ -8,6 +8,7 @@ from sglang.srt.eplb.expert_location_dispatch import (
     solve_lplb_prob,
     topk_ids_logical_to_physical,
 )
+from sglang.srt.layers.dp_attention import dp_local_rows
 from sglang.srt.layers.moe.topk import (
     StandardTopKOutput,
     _zero_topk_weights_padded_region,
@@ -19,8 +20,11 @@ from sglang.srt.layers.moe.topk import (
     routing_simulation_enabled,
     select_experts,
 )
-from sglang.srt.layers.moe.utils import has_per_rank_fused_shared_slots
-from sglang.srt.runtime_context import get_exec, get_forward
+from sglang.srt.layers.moe.utils import (
+    has_per_rank_fused_shared_slots,
+    is_replicated_moe_decode,
+)
+from sglang.srt.runtime_context import get_exec, get_forward, get_parallel
 
 if TYPE_CHECKING:
     from sglang.srt.eplb.expert_location_dispatch import ExpertLocationDispatchInfo
@@ -220,17 +224,29 @@ def _finalize_topk_npu(
         topk_ids = routed_ids
     # NPU dispatch retains valid IDs; duplicating a padded row's routes onto
     # expert zero can exceed per-expert capacity in fused dispatch backends.
-    _zero_topk_weights_padded_region(topk_weights, num_token_non_padded)
+    replicated = is_replicated_moe_decode()
+    gathered = replicated and get_parallel().attn_dp_size > 1
+    # A local count cannot mask a concatenation of padded DP slots.
+    if not gathered:
+        _zero_topk_weights_padded_region(topk_weights, num_token_non_padded)
     recorder_ids = routed_ids
-    if (
-        num_token_non_padded is not None
-        # Check the configured mode because recording can start after capture.
-        # The graph must already mask padded expert IDs with -1 for the recorder.
-        and get_exec().moe.expert_distribution_recorder_mode is not None
-    ):
-        rows = torch.arange(topk_ids.shape[0], device=topk_ids.device)
-        recorder_ids = routed_ids.masked_fill(
-            (rows >= num_token_non_padded)[:, None], -1
-        )
+    # The recorder can start after graph capture.
+    recorder_mode = get_exec().moe.expert_distribution_recorder_mode
+    if recorder_mode is not None:
+        if gathered:
+            recorder_ids = dp_local_rows(recorder_ids)
+        if num_token_non_padded is not None:
+            rows = torch.arange(recorder_ids.shape[0], device=topk_ids.device)
+            recorder_ids = recorder_ids.masked_fill(
+                (rows >= num_token_non_padded)[:, None], -1
+            )
+        if replicated and recorder_mode in ("stat", "per_pass"):
+            # Count each local row once across attention TP and prefill CP.
+            parallel = get_parallel()
+            replicas = parallel.tp_size // parallel.attn_dp_size
+            if replicas > 1:
+                recorder_ids = recorder_ids.tensor_split(replicas)[
+                    parallel.tp_rank % replicas
+                ]
     get_global_expert_distribution_recorder().on_select_experts(topk_ids=recorder_ids)
     return StandardTopKOutput(topk_weights, topk_ids, router_logits)

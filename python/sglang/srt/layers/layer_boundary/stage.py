@@ -46,6 +46,7 @@ from sglang.srt.layers.layer_boundary.row_transport import (
     TransportExit,
     validate_invocation,
 )
+from sglang.srt.layers.moe.utils import moe_replicates_decode_rows
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.runtime_context import get_forward
 
@@ -536,4 +537,47 @@ def check_stage_producers(model: torch.nn.Module) -> None:
             "stage boundaries complete their producers' output sums, but these "
             f"submodules sum their own output: {', '.join(offenders[:8])}"
             + (f" (and {len(offenders) - 8} more)" if len(offenders) > 8 else "")
+        )
+
+    if moe_replicates_decode_rows():
+        _check_replicated_moe(model)
+
+
+def _check_replicated_moe(model: torch.nn.Module) -> None:
+    from sglang.srt.layers.linear import RowParallelLinear
+    from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
+
+    # Only a standard sparse FFN boundary binds the full-row decode path.
+    # Custom blocks may shard its inputs or sum its combined output again.
+    unbound = {m for m in model.modules() if isinstance(m, FusedMoE)}
+    for layer in model.modules():
+        if not any(
+            isinstance(v, StageBoundary)
+            and v.kind is StageKind.FFN
+            and v.declaration.sparse
+            and v.declaration.row_transport is None
+            and BatchVariant.UNPADDED in v.plan.paths
+            for v in vars(layer).values()
+        ):
+            continue
+        for block in layer.children():
+            experts = unbound.intersection(block.modules())
+            if not experts:
+                continue
+            # The routed sum cannot finish a shared TP projection. The dedicated
+            # shared-expert group completes its own reduce-scatter.
+            if any(
+                isinstance(m, RowParallelLinear)
+                and m.input_size_per_partition < m.input_size
+                and m.parallel_group != "shared_experts_tp"
+                for m in block.modules()
+            ):
+                raise ValueError(
+                    "Replicated MoE decode requires complete shared expert outputs."
+                )
+            unbound.difference_update(experts)
+    if unbound:
+        raise ValueError(
+            "Replicated MoE decode requires a standard sparse FFN boundary "
+            "with complete input rows and no extra output reduction."
         )

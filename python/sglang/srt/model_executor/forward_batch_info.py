@@ -2006,6 +2006,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
 
     def prepare_mlp_sync_batch(self, model_runner: ModelRunner):
         from sglang.srt.batch_overlap.two_batch_overlap import TboForwardBatchPreparer
+        from sglang.srt.layers.moe.utils import moe_replicates_decode_rows
 
         assert self.global_num_tokens_cpu is not None
         assert self.global_num_tokens_for_logprob_cpu is not None
@@ -2025,11 +2026,12 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             if self.dp_spec_prefill_coordination_applied
             else None
         )
+        # Only a reduce-scatter needs rows divisible by attention TP.
+        replicated_decode = not self.is_extend_in_batch and moe_replicates_decode_rows()
+        tp_alignment = 1 if replicated_decode else attn_tp_size
         for i in range(sync_group_size):
-            # make sure that the padded length is divisible by attn_tp_size because we may need reduce-scatter across attn_tp dim.
-            # there is no reduce-scatter in LM logprob, so we do not need to adjust the padded length for logprob
             slot_alignment = (
-                attn_tp_size
+                tp_alignment
                 if dspark_block_alignment is None
                 or (
                     prefill_mask is not None
@@ -2095,6 +2097,15 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
                 global_num_tokens = [bucket] * sync_group_size
             else:
                 self.can_run_dp_prefill_cuda_graph = False
+        if (
+            replicated_decode
+            and sync_group_size > 1
+            and dp_padding_mode.is_max_len()
+            and max(global_num_tokens) % attn_tp_size
+        ):
+            # MAX_LEN gathers via attention-TP reduce-scatter. SUM_LEN gathers
+            # through a sum instead, preserving whole verify windows and odd BS.
+            dp_padding_mode = DpPaddingMode.SUM_LEN
         if self.dp_spec_prefill_coordination_applied:
             # Preserve each rank's forward mode on coordinated steps.
             dp_padding_mode = DpPaddingMode.SUM_LEN
@@ -2113,8 +2124,8 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
 
         num_tokens = global_num_tokens[dp_slot_in(global_num_tokens)]
 
-        self.attn_tp_sequence_sharded = model_runner.attn_tp_sequence_sharded(
-            num_tokens
+        self.attn_tp_sequence_sharded = (
+            not replicated_decode and model_runner.attn_tp_sequence_sharded(num_tokens)
         )
 
         self.global_dp_buffer_len = buffer_len

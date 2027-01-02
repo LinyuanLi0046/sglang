@@ -56,7 +56,7 @@ from sglang.srt.layers.layer_boundary.residual.add_norm import (
 from sglang.srt.layers.layer_boundary.row_transport import RowTransport
 from sglang.srt.layers.layer_boundary.stage import StageBoundary
 from sglang.srt.layers.moe import is_moe_input_scattered_across_dp_ranks
-from sglang.srt.layers.moe.utils import bound_moe_backends
+from sglang.srt.layers.moe.utils import bound_moe_backends, moe_replicates_decode_rows
 from sglang.srt.runtime_context import get_exec, get_parallel
 
 _use_ag_after_qlora = envs.SGLANG_USE_AG_AFTER_QLORA.get()
@@ -107,7 +107,7 @@ def _active_variants():
         yield BatchVariant.INPUT_SCATTERED
     if layernorm_sp.layernorm_sp_enabled():
         yield BatchVariant.SEQUENCE_PARALLEL
-    if _unpadded_possible():
+    if _unpadded_possible() or moe_replicates_decode_rows():
         yield BatchVariant.UNPADDED
 
 
@@ -170,14 +170,13 @@ def _resolve_ffn(
     axes, attention, local, full = _row_layouts(variant)
     on_rank_rows = _ffn_on_rank_rows(sparse, dense_tp_size)
     if variant is BatchVariant.UNPADDED and on_rank_rows:
-        # Rows that do not divide over attention TP stay whole: the FFN runs on
-        # the attention's rows (an a2a MoE dispatches them from every
-        # attention-TP rank) and its output is complete, as a2a's combine or
-        # local compute leaves it.
+        # Replicated experts need every DP slot in the same order. Combine
+        # completes the sum, so only the output is sliced back to attention rows.
+        rows = full if sparse and moe_replicates_decode_rows() else attention
         return (
             StageContract(
-                InputContract(attention, read=read),
-                OutputContract(attention, update=update, transform=output_transform),
+                InputContract(rows, read=read),
+                OutputContract(rows, update=update, transform=output_transform),
             ),
             attention,
             attention,

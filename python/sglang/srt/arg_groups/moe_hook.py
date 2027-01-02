@@ -524,6 +524,36 @@ def validate_ascend_ops_config(view: Any) -> dict:
         raise ValueError(
             f"Invalid --moe-ascend-ops-config for ascend_ops MoE backend: {exc}"
         ) from exc
+    if parsed_moe_ascend_ops_config.decode == "allreduce":
+        if parsed_moe_ascend_ops_config.uses_fused_op:
+            raise ValueError(
+                "allreduce decode requires allgather or alltoallv prefill."
+            )
+        if view.disable_attn_tp_gather:
+            raise ValueError("allreduce decode requires attention TP gather.")
+        if view.attn_dp_size > 1 and envs.SGLANG_SCHEDULER_SKIP_ALL_GATHER.get():
+            raise ValueError(
+                "allreduce decode needs synchronized DP row counts. "
+                "Unset SGLANG_SCHEDULER_SKIP_ALL_GATHER."
+            )
+        if view.ep_num_redundant_experts:
+            raise ValueError(
+                "allreduce decode requires a single physical copy of each expert."
+            )
+        if view.speculative_algorithm is not None and (
+            view.speculative_algorithm not in ("EAGLE", "NEXTN", "EAGLE3")
+            or view.enable_multi_layer_eagle
+        ):
+            raise ValueError("allreduce decode supports single-layer EAGLE drafts.")
+        if (
+            view.speculative_algorithm is not None
+            and view.attn_dp_size > 1
+            and envs.SGLANG_ENABLE_DP_SPEC_PREFILL_COORDINATION.get()
+        ):
+            raise ValueError(
+                "allreduce decode with DP attention requires "
+                "SGLANG_ENABLE_DP_SPEC_PREFILL_COORDINATION=0."
+            )
     logger.info(
         "ascend_ops MoE backend enabled for main=%s, draft=%s with "
         "prefill=%s, decode=%s, low_latency comm_alg dispatch=%r combine=%r.",

@@ -1172,7 +1172,10 @@ class ExecMoe(msgspec.Struct):
             "Configuration for the ascend_ops MoE backend used by the main "
             "model and/or speculative draft as a JSON object, "
             'for example {"prefill":"alltoallv","decode":"fused_op"}. '
-            "Either phase can select fused_op to use MegaMoE."
+            "Prefill supports alltoallv (default) or allgather. Decode supports "
+            "low_latency (default) or allreduce for BF16 MoE with TP=EP "
+            "and replicated decode rows, including DP attention and EAGLE MTP. "
+            "Either phase can select fused_op, except with allreduce decode."
         ),
     ] = None
     elastic_ep_backend: A[
